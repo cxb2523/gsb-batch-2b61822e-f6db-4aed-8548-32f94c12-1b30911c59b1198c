@@ -60,6 +60,7 @@ export class MiniMap {
   private mapping: Mapping = { scale: 1, x: 0, y: 0 };
   private cacheKey = "";
   private dragging: number | null = null;
+  private destroyed = false;
 
   constructor(
     host: HTMLElement,
@@ -103,6 +104,7 @@ export class MiniMap {
 
   /** Redraws the minimap; call after every rendered frame of the flow. */
   draw(): void {
+    if (this.destroyed) return;
     const engine = this.engine();
     const width = this.options.width ?? 200;
     const height = this.options.height ?? 150;
@@ -192,13 +194,21 @@ export class MiniMap {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.dragging = null;
+    this.element.removeEventListener("pointerdown", this.onPointerDown);
+    this.element.removeEventListener("pointermove", this.onPointerMove);
+    this.element.removeEventListener("pointerup", this.onPointerUp);
+    this.element.removeEventListener("pointercancel", this.onPointerUp);
+    this.element.removeEventListener("wheel", this.onWheel);
     this.element.remove();
   }
 
   /** Centres the flow's view on the flow point under a minimap pointer position. */
   private centreOn(event: PointerEvent): void {
     const engine = this.engine();
-    if (!engine) return;
+    if (!engine || this.destroyed) return;
     const box = this.element.getBoundingClientRect();
     const { scale, x, y } = this.mapping;
     const fx = (event.clientX - box.left) / scale + x;
@@ -209,7 +219,7 @@ export class MiniMap {
   }
 
   private onPointerDown = (event: PointerEvent): void => {
-    if (this.options.pannable === false || event.button !== 0) return;
+    if (this.destroyed || this.options.pannable === false || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     this.dragging = event.pointerId;
@@ -218,18 +228,18 @@ export class MiniMap {
   };
 
   private onPointerMove = (event: PointerEvent): void => {
-    if (this.dragging !== event.pointerId) return;
+    if (this.destroyed || this.dragging !== event.pointerId) return;
     this.centreOn(event);
   };
 
   private onPointerUp = (event: PointerEvent): void => {
-    if (this.dragging !== event.pointerId) return;
+    if (this.destroyed || this.dragging !== event.pointerId) return;
     this.dragging = null;
     if (this.element.hasPointerCapture(event.pointerId)) this.element.releasePointerCapture(event.pointerId);
   };
 
   private onWheel = (event: WheelEvent): void => {
-    if (this.options.zoomable === false) return;
+    if (this.destroyed || this.options.zoomable === false) return;
     const engine = this.engine();
     if (!engine) return;
     event.preventDefault();

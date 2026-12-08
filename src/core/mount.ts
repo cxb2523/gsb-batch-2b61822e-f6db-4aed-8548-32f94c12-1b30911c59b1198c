@@ -343,6 +343,8 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
   let engine: Engine | null = null;
   let lostTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
+  /** Set once the Canvas 2D fallback has reported, so `onFallback` can never fire twice (or after destroy). */
+  let fallbackReported = false;
   let minimap: MiniMap | null = null;
   let controls: Controls | null = null;
   /** Set by the controls panel's lock button: dragging, connecting and selecting are off. */
@@ -383,6 +385,7 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
         setInteractive: (interactive) => {
           locked = !interactive;
           engine?.setOptions(engineOptions(current));
+          controls?.setInteractive(interactive);
           p().onInteractiveChange?.(interactive);
         },
       },
@@ -417,6 +420,9 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
     nodesDraggable: !locked && (o.nodesDraggable ?? true),
     nodesConnectable: !locked && (o.nodesConnectable ?? true),
     elementsSelectable: !locked && (o.elementsSelectable ?? true),
+    // The engine-wide lock gates every graph-changing gesture, including ones
+    // the three flags above do not cover: resize, edge controls, box select and Delete.
+    interactive: !locked,
     zoomOnDoubleClick: o.zoomOnDoubleClick ?? true,
     zoomOnScroll: o.zoomOnScroll ?? true,
     connectionRadius: o.connectionRadius ?? 20,
@@ -476,6 +482,8 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
       if (lostTimer) clearTimeout(lostTimer);
       lostTimer = setTimeout(() => {
         lostTimer = null;
+        // A restore, a fallback already in flight, or destroy() can have happened first.
+        if (destroyed || fallbackReported) return;
         fallBack(new Error("thoth-flow: the WebGL context was lost and not restored"));
       }, CONTEXT_RESTORE_GRACE_MS);
     },
@@ -581,9 +589,16 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
   /**
    * Switches to the Canvas 2D fallback. A canvas element keeps the first kind
    * of context it was asked for, so the fallback always gets a new element.
+   * The viewport, selection and lock state are handed to the replacement so
+   * nothing on screen changes apart from the drawing backend.
    */
   const fallBack = (reason: Error): boolean => {
-    if (destroyed) return false;
+    if (destroyed || fallbackReported) return false;
+    // Any pending context-loss timer belongs to the engine we are replacing.
+    if (lostTimer) {
+      clearTimeout(lostTimer);
+      lostTimer = null;
+    }
     const previous = engine;
     const viewport = previous?.getViewport();
     const selection = previous?.getSelection();
@@ -596,15 +611,21 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
     try {
       created = new Engine(canvas, { renderer: "canvas2d" });
     } catch (error) {
-      queueMicrotask(() => p().onError?.(toError(error)));
+      queueMicrotask(() => {
+        if (!destroyed) p().onError?.(toError(error));
+      });
       return false;
     }
     engine = created;
+    // configure() re-applies the current options, including the lock state (`interactive`).
     configure(created);
     if (viewport) created.setViewport(viewport);
     if (selection && (selection.nodes.length || selection.edges.length)) created.setSelection(selection);
+    fallbackReported = true;
     // Report on the next microtask so the caller has the handle before callbacks run.
-    queueMicrotask(() => p().onFallback?.(reason));
+    queueMicrotask(() => {
+      if (!destroyed) p().onFallback?.(reason);
+    });
     return true;
   };
 
@@ -612,13 +633,16 @@ export function mount(container: HTMLElement, initial: FlowOptions): FlowHandle 
     try {
       engine = new Engine(canvas, { renderer: "canvas2d" });
     } catch (error) {
-      queueMicrotask(() => p().onError?.(toError(error)));
+      queueMicrotask(() => {
+        if (!destroyed) p().onError?.(toError(error));
+      });
       return handle;
     }
   } else {
     try {
       engine = new Engine(canvas, { renderer: "webgl2" });
     } catch (error) {
+      // fallBack() reports onFallback itself, or onError when the CPU path cannot start either.
       if (!fallBack(toError(error))) return handle;
     }
   }

@@ -34,7 +34,7 @@ controls: {
 | `backgroundColor` / `color` | white / slate | Button background and icon colour |
 | `ariaLabel` | `"Controls"` | Accessible name of the toolbar |
 
-The lock button switches dragging, connecting and selecting off together (it overrides `nodesDraggable`, `nodesConnectable` and `elementsSelectable` until pressed again) and reports the new state through `onInteractiveChange(interactive)`.
+The lock button makes the whole canvas read-only: it switches off node dragging and resizing, edge control-point drags, connecting, box and click selection and the Delete key together, and reports the new state through `onInteractiveChange(interactive)`. Panning and zooming stay available. The lock is held inside the canvas, so forwarding the rest of your options on a host re-render never unlocks it; only the button (or another press of it) changes the state, and unlocking restores every interaction. The same lock state is carried through a GPU-to-Canvas-2D fallback.
 
 The panel is plain HTML buttons above the canvas. It draws nothing on the canvas and does no work per frame.
 

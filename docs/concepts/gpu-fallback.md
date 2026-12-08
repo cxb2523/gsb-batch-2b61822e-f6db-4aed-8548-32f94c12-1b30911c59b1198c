@@ -13,7 +13,7 @@ Thoth Flow is built for the GPU: every canvas starts with **WebGL2**. When WebGL
 | --- | --- |
 | WebGL2 works (almost every desktop and phone) | WebGL2 |
 | The browser has no WebGL2, or the GPU is blocked or disabled | Canvas 2D, and `onFallback` is called |
-| The GPU context is lost (driver reset) and does not come back within a few seconds | Switches to Canvas 2D in place, keeping the viewport and selection, and calls `onFallback` |
+| The GPU context is lost (driver reset) and does not come back within a few seconds | Switches to Canvas 2D in place, keeping the viewport, selection and lock state, and calls `onFallback` |
 | Neither WebGL2 nor Canvas 2D can start | `onError` is called and nothing is drawn |
 
 A WebGL2 implementation that runs on the CPU (SwiftShader, llvmpipe, WARP) still counts as WebGL2. Chrome no longer turns these on automatically, so on machines without a GPU you will usually get the Canvas 2D fallback instead.

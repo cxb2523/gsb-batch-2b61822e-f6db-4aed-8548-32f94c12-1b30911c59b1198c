@@ -250,6 +250,13 @@ export interface EngineOptions {
   zoomActivationKeyCode: KeyCode | null;
   /** Deletes the selected nodes and edges. */
   deleteKeyCode: KeyCode | null;
+  /**
+   * The canvas-wide interactivity lock, driven by the controls panel's lock
+   * button. While locked every gesture that changes graph data is refused —
+   * node drags and resizes, connections, edge control drags, box selection and
+   * the Delete key — while panning and zooming keep working.
+   */
+  interactive: boolean;
 }
 
 /** A key name (`KeyboardEvent.key` or `.code`, e.g. "Delete", "Space", "Shift") or a list of alternatives. */
@@ -284,6 +291,7 @@ const DEFAULT_OPTIONS: EngineOptions = {
   panActivationKeyCode: "Space",
   zoomActivationKeyCode: ["Meta", "Control"],
   deleteKeyCode: ["Backspace", "Delete"],
+  interactive: true,
 };
 
 const MODIFIERS: Record<string, "shiftKey" | "ctrlKey" | "metaKey" | "altKey"> = { Shift: "shiftKey", Control: "ctrlKey", Meta: "metaKey", Alt: "altKey" };
@@ -1298,9 +1306,10 @@ export class Engine {
       edge: null,
     };
     if (event.button === 0 && !press.panKey) {
-      const resize = this.options.nodesDraggable ? this.pickResize(flow) : null;
-      const control = resize ? null : this.pickControl(flow);
-      const handle = resize || control || !this.options.nodesConnectable ? null : this.pickHandle(flow, "source", HANDLE_HIT);
+      // Locked: presses never start a data-changing gesture; they can still click or pan.
+      const resize = this.options.interactive && this.options.nodesDraggable ? this.pickResize(flow) : null;
+      const control = resize ? null : this.options.interactive ? this.pickControl(flow) : null;
+      const handle = resize || control || !this.options.interactive || !this.options.nodesConnectable ? null : this.pickHandle(flow, "source", HANDLE_HIT);
       if (resize) press.resize = resize;
       else if (control) press.control = control;
       else if (handle) press.connect = { ...handle, to: flow, target: null };
@@ -1331,11 +1340,11 @@ export class Engine {
       const node = press.nodeIndex >= 0 ? (this.nodes[press.nodeIndex] as FlowNode) : null;
       if (press.panKey) {
         press.mode = "pan";
-      } else if (press.button === 0 && press.boxKey && this.options.elementsSelectable) {
+      } else if (press.button === 0 && press.boxKey && this.options.interactive && this.options.elementsSelectable) {
         // The selection key always draws a selection box, even when the drag starts on a node.
         press.mode = "box";
         press.box = { ...press.startFlow };
-      } else if (node && press.button === 0 && this.options.nodesDraggable && node.draggable !== false && this.onDragHandle(press.nodeIndex, press.startFlow)) {
+      } else if (node && press.button === 0 && this.options.interactive && this.options.nodesDraggable && node.draggable !== false && this.onDragHandle(press.nodeIndex, press.startFlow)) {
         // Dragging an unselected node selects it first, as XY Flow does.
         if (this.options.elementsSelectable && !this.selNodes.has(node.id)) {
           const additive = this.isHeld(this.options.multiSelectionKeyCode, event);
@@ -1354,7 +1363,7 @@ export class Engine {
       } else if (node && press.button === 0) {
         // A press on a node that may not be dragged (or outside its drag handle) never pans.
         press.mode = "none";
-      } else if (press.button === 0 && this.options.elementsSelectable && !this.options.panOnDrag && this.options.selectionOnDrag) {
+      } else if (press.button === 0 && this.options.interactive && this.options.elementsSelectable && !this.options.panOnDrag && this.options.selectionOnDrag) {
         press.mode = "box";
         press.box = { ...press.startFlow };
       } else if (press.button === 1 || this.options.panOnDrag) {
@@ -1592,7 +1601,7 @@ export class Engine {
     const isDouble = now - this.lastClick.time < DOUBLE_CLICK_MS && this.lastClick.key === key;
     this.lastClick = { time: isDouble ? 0 : now, key };
 
-    if (this.options.elementsSelectable) {
+    if (this.options.interactive && this.options.elementsSelectable) {
       if (node) {
         if (additive) {
           const next = new Set(this.selNodes);
@@ -1635,18 +1644,19 @@ export class Engine {
     let nodeIndex = -1;
     let edge: FlowEdge | null = null;
 
-    const resize = this.options.nodesDraggable ? this.pickResize(flow) : null;
+    const canMove = this.options.interactive && this.options.nodesDraggable;
+    const resize = canMove ? this.pickResize(flow) : null;
     if (resize) {
       cursor = resize.dirX !== 0 && resize.dirY !== 0 ? (resize.dirX === resize.dirY ? "nwse-resize" : "nesw-resize") : resize.dirX !== 0 ? "ew-resize" : "ns-resize";
-    } else if (this.pickControl(flow)) {
+    } else if (this.options.interactive && this.pickControl(flow)) {
       cursor = "grab";
     } else {
       const hit = this.pick(flow);
       nodeIndex = hit.nodeIndex;
       edge = hit.edge;
-      if (this.options.nodesConnectable && this.pickHandle(flow, "source", HANDLE_HIT)) cursor = "crosshair";
+      if (this.options.interactive && this.options.nodesConnectable && this.pickHandle(flow, "source", HANDLE_HIT)) cursor = "crosshair";
       else if (edge) cursor = "pointer";
-      else if (nodeIndex >= 0) cursor = this.options.nodesDraggable && (this.nodes[nodeIndex] as FlowNode).draggable !== false && this.onDragHandle(nodeIndex, flow) ? "grab" : "default";
+      else if (nodeIndex >= 0) cursor = canMove && (this.nodes[nodeIndex] as FlowNode).draggable !== false && this.onDragHandle(nodeIndex, flow) ? "grab" : "default";
     }
     this.canvas.style.cursor = cursor;
 
@@ -1741,7 +1751,7 @@ export class Engine {
       // Keep the page from scrolling while Space is used to pan the canvas.
       event.preventDefault();
     }
-    if (!event.repeat && isKey(this.options.deleteKeyCode, event) && (this.selNodes.size > 0 || this.selEdges.size > 0)) {
+    if (!event.repeat && this.options.interactive && isKey(this.options.deleteKeyCode, event) && (this.selNodes.size > 0 || this.selEdges.size > 0)) {
       // Only what the user can see: a node selected and then hidden must not vanish from the data unseen.
       const nodes = [...this.selNodes].filter((id) => !this.isHiddenNode(id)).map((id) => ({ id }));
       const edges = [...this.selEdges].filter((id) => this.isVisibleEdge(id)).map((id) => ({ id }));
