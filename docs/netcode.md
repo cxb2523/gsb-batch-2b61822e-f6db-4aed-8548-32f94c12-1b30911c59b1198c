@@ -145,7 +145,17 @@ Register the plugin once at server setup; without it `lagCompensated` is a no-op
 server.use(new LagCompensation({ tickRate: 20, historyMs: 500, components: [Position] }));
 ```
 
-`LagCompensation` only rewinds the components you register with it. Anything not listed is read at the current tick. The history is a preallocated ring of binary records, so steady-state ticks and rewinds allocate nothing, but its memory scales with `maxEntities × ringSize × bytesPerEntity`. Register one instance per server, not per match or per peer.
+`LagCompensation` only rewinds the components you register with it: their
+historical field values and membership are replayed. An unregistered
+component keeps its live values on entities still alive at the target tick;
+register every component a hit test reads. The rewind also replays entity
+lifecycle (spawns and despawns), and any change the handler makes inside the
+callback — including throws — is rolled back before the next system runs.
+Out-of-window ticks clamp to the nearest retained record; check
+`lagComp.lastRewind.status` to tell an exact rewind from a clamp. The history
+is a preallocated ring of binary records, so steady-state ticks and rewinds
+allocate nothing, but its memory scales with `maxEntities × ringSize ×
+bytesPerEntity`. Register one instance per server, not per match or per peer.
 
 ### Area of interest — filtering what each peer receives
 
@@ -747,12 +757,47 @@ interface LagCompensationOptions {
   components: Component<any>[];  // components whose history is recorded
 }
 
+type RewindStatus =
+  | 'exact'          // a record for the requested tick was applied
+  | 'interpolated'   // between records; newest at-or-before tick applied
+  | 'clamped-past'   // older than the window: oldest record applied
+  | 'clamped-future' // ahead of the newest: newest record applied
+  | 'no-history';    // nothing recorded yet; callback saw the live world
+
+interface RewindResolution {
+  status: RewindStatus;
+  resolvedTick: number;
+  requestedTick: number;
+  oldestTick?: number;
+  newestTick?: number;
+}
+
 class LagCompensation {
   rewind<T>(clientTick: number, fn: () => T): T;
+  lastRewind: RewindResolution | null; // how the last rewind resolved
 }
 ```
 
-History is a ring of preallocated binary records sized from `maxEntities × ((historyMs / 1000 × tickRate) + 1)`; steady-state ticks and rewinds allocate nothing. Register one instance per server at setup, never per match or per peer.
+Every retained record stores the complete alive-id list plus one entry per
+entity that changed that tick (dirty entities and tracked-component
+adds/removes). A rewind replays the retained records forward, so an entity
+that never moves is still present with its carried-forward state — rewinds
+never read missing or stale data. Entity lifecycle is part of the history:
+entities despawned before the target tick are revived for the callback and
+entities born after it are hidden, including recycled ids. Spawns, despawns,
+and component changes made inside the callback are rolled back afterwards,
+and the world is restored even when the callback throws.
+
+Out-of-window queries degrade rather than fail: `clamped-past` applies the
+oldest retained record, `clamped-future` the newest, and `no-history` runs
+the callback against the live world. Inspect `lastRewind.status` when the
+caller must distinguish an exact hit from a clamped one.
+
+History is a ring of preallocated binary records sized from
+`maxEntities × ((historyMs / 1000 × tickRate) + 1)`; steady-state ticks and
+rewinds allocate nothing and the ring bounds memory regardless of match
+length. Register one instance per server at setup, never per match or per
+peer.
 
 Writing your own plugin:
 

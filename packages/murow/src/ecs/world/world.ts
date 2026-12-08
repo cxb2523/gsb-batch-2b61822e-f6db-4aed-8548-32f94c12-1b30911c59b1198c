@@ -5,6 +5,7 @@ import { ComponentStore } from "../components/component-store";
 import { EntityHandle } from "../entity/entity-handle";
 import { WorldSystems } from "./systems";
 import { serializeEntity, restoreEntity, entityByteSize } from "./codec";
+import { createCheckpoint, type WorldCheckpoint } from "./checkpoint";
 import { EntityManager, type Entity } from "../entity/entity-manager";
 import { ComponentManager } from "../components/component-manager";
 import { QueryManager } from "../query/query-manager";
@@ -443,5 +444,126 @@ export class World extends WorldSystems {
      */
     private _queryByMaskKey(maskKey: string, requiredMask: number[]): readonly Entity[] {
         return this.queryManager.queryByMaskKey(maskKey, requiredMask);
+    }
+
+    // ——— transactional checkpoint/restore ———
+    //
+    // These back the netcode lag-compensation rewind: capture the full world
+    // (lifecycle, every component, queries, dirty and despawn trackers),
+    // mutate it inside a callback, and roll every change back afterwards. A
+    // checkpoint is a private copy of every buffer it names, so restoring it
+    // never mutates it and the same snapshot can be applied more than once.
+
+    /** Fresh-id frontier of the entity manager (the next non-recycled id). */
+    get entityIdFrontier(): number {
+        return this.entityManager.nextId;
+    }
+
+    /** Allocate an empty checkpoint buffer set sized for this world. */
+    createCheckpoint(): WorldCheckpoint {
+        return createCheckpoint(
+            this.entityManager.getMaxEntities(),
+            this.componentManager.getComponents() as Component<any>[],
+        );
+    }
+
+    /**
+     * Capture every piece of restorable world state into `target`. Pass the
+     * same object repeatedly to reuse its buffers and stay allocation-free
+     * after the first call; the object must have been created by this world
+     * (or another world with identical capacity and component ordering).
+     */
+    captureCheckpoint(target?: WorldCheckpoint): WorldCheckpoint {
+        const cp = target ?? this.createCheckpoint();
+        if (cp.maxEntities !== this.entityManager.getMaxEntities()) {
+            throw new Error(
+                `World.captureCheckpoint: checkpoint capacity ${cp.maxEntities} ` +
+                    `does not match world capacity ${this.entityManager.getMaxEntities()}.`,
+            );
+        }
+        const components = this.componentManager.getComponents();
+        if (cp.componentStates.length !== components.length) {
+            throw new Error(
+                'World.captureCheckpoint: checkpoint was allocated for a different ' +
+                    `component set (${cp.componentStates.length} vs ${components.length}). ` +
+                    'Registering components after checkpoint allocation invalidates it; allocate a new one.',
+            );
+        }
+
+        cp.nextEntityId = this.entityManager.nextId;
+        cp.aliveCount = this.entityManager.captureAlive(cp.aliveDense);
+        cp.freeCount = this.entityManager.captureFreeIds(cp.freeIds);
+
+        for (let i = 0; i < components.length; i++) {
+            const state = cp.componentStates[i]!;
+            this.componentManager.captureComponent(i, state.presence, state.fields);
+        }
+
+        for (let i = 0; i < this.dirtyTracker.bitmapCount; i++) {
+            const bits = cp.dirtyBits[i];
+            if (bits !== null && bits !== undefined) this.dirtyTracker.captureBitmap(i, bits);
+        }
+
+        cp.despawnCount = this.despawnTracker.entryCount;
+        return cp;
+    }
+
+    /**
+     * Restore every piece of world state captured in `checkpoint`, including
+     * entity lifecycle: entities spawned after the capture are removed and
+     * their ids returned, despawned entities are revived with their
+     * components, and the fresh-id frontier is wound back so ids cannot alias.
+     * The checkpoint itself is untouched.
+     */
+    restoreCheckpoint(checkpoint: WorldCheckpoint): void {
+        if (checkpoint.maxEntities !== this.entityManager.getMaxEntities()) {
+            throw new Error(
+                `World.restoreCheckpoint: checkpoint capacity ${checkpoint.maxEntities} ` +
+                    `does not match world capacity ${this.entityManager.getMaxEntities()}.`,
+            );
+        }
+
+        // Lifecycle first: presence bit checks below are only meaningful once
+        // the alive set matches the captured one.
+        this.entityManager.restoreLifecycle(
+            checkpoint.aliveDense,
+            checkpoint.aliveCount,
+            checkpoint.freeIds,
+            checkpoint.freeCount,
+            checkpoint.nextEntityId,
+        );
+
+        const components = this.componentManager.getComponents();
+        for (let i = 0; i < components.length; i++) {
+            const state = checkpoint.componentStates[i];
+            if (state === undefined) break;
+            this.componentManager.restoreComponent(i, state.presence, state.fields);
+        }
+
+        // Single-component queries alias the member lists rebuilt above;
+        // multi-component caches are recomputed from the restored masks
+        // because the checkpoint's query buffers describe another state.
+        this.queryManager.rebuildAllQueries();
+
+        for (let i = 0; i < this.dirtyTracker.bitmapCount; i++) {
+            const bits = checkpoint.dirtyBits[i];
+            if (bits !== null && bits !== undefined) this.dirtyTracker.restoreBitmap(i, bits);
+        }
+
+        this.despawnTracker.restoreCount(checkpoint.despawnCount);
+    }
+
+    /**
+     * Capture the world, run `fn`, and roll back to the capture even if `fn`
+     * throws. The callback's return value (or thrown error) propagates to the
+     * caller; the world is always restored first.
+     */
+    transact<T>(fn: () => T): T {
+        const checkpoint = this.captureCheckpoint();
+        try {
+            return fn();
+        } finally {
+            this.restoreCheckpoint(checkpoint);
+        }
     }
 }

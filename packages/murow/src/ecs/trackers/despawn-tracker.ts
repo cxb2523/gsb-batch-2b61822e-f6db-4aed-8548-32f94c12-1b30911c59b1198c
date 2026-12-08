@@ -25,4 +25,20 @@ export class DespawnTracker {
     flush(): void {
         this.count = 0;
     }
+
+    // ——— transactional checkpoint/restore (e.g. lag-compensation rewind) ———
+
+    /** Number of despawn entries currently logged. */
+    get entryCount(): number {
+        return this.count;
+    }
+
+    /**
+     * Truncate the log back to a previously captured length. Entries appended
+     * since the checkpoint (e.g. despawns performed inside a rewind) are
+     * dropped; the remaining entries are append-only and need no copy.
+     */
+    restoreCount(count: number): void {
+        this.count = count;
+    }
 }

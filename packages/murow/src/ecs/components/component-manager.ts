@@ -244,4 +244,57 @@ export class ComponentManager {
         }
         return result;
     }
+
+    // ——— transactional checkpoint/restore (e.g. lag-compensation rewind) ———
+
+    /**
+     * Copy component `index`'s per-entity presence bit and every field array
+     * into caller-owned buffers. `presence` must hold `maxEntities` entries;
+     * `fields` must be aligned to the component's field order.
+     */
+    captureComponent(
+        index: number,
+        presence: Uint8Array,
+        fields: (Float32Array | Int32Array | Uint32Array | Uint16Array | Uint8Array)[],
+    ): void {
+        const wordIndex = index >>> 5;
+        const bit = 1 << (index & 31);
+        const masks = this.componentMasks[wordIndex]!;
+        for (let e = 0; e < this.maxEntities; e++) {
+            presence[e] = (masks[e]! & bit) !== 0 ? 1 : 0;
+        }
+        const raw = this.stores[index]!.getRawArrays();
+        for (let fi = 0; fi < raw.length; fi++) fields[fi]!.set(raw[fi]!);
+    }
+
+    /**
+     * Rebuild component `index` from captured presence and field data: the
+     * membership bitmask, the maintained member list, and the store's field
+     * arrays are all replaced in place.
+     */
+    restoreComponent(
+        index: number,
+        presence: Uint8Array,
+        fields: (Float32Array | Int32Array | Uint32Array | Uint16Array | Uint8Array)[],
+    ): void {
+        // Field data is replaced wholesale first; only presence/membership
+        // needs per-entity bookkeeping afterwards.
+        const store = this.stores[index]!;
+        const raw = store.getRawArrays();
+        for (let fi = 0; fi < raw.length; fi++) raw[fi]!.set(fields[fi]!);
+
+        const members = this.members[index]!;
+        members.buffer.length = 0;
+        const wordIndex = index >>> 5;
+        const masks = this.componentMasks[wordIndex]!;
+        const bit = 1 << (index & 31);
+        for (let e = 0; e < this.maxEntities; e++) {
+            if (presence[e] === 1) {
+                masks[e]! |= bit;
+                setInsert(members, e);
+            } else {
+                masks[e]! &= ~bit;
+            }
+        }
+    }
 }

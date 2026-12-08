@@ -575,7 +575,7 @@ too.
 
 ### `LagCompensation`
 
-Ring buffer of component snapshots over `historyMs`. Inside a server
+Ring buffer of full-state history over `historyMs`. Inside a server
 handler, `ctx.lagCompensated(fn)` runs `fn` with the world rewound to
 the tick the client believed it was on.
 
@@ -586,6 +586,16 @@ server.use(new LagCompensation({
   components: [Position],
 }));
 ```
+
+Each record holds the complete alive-id list plus the entities that
+changed that tick, so a rewind materializes every registered component
+for every entity — stationary entities are carried forward, never
+missing. Entity spawns, despawns, and tracked-component adds/removes are
+part of the history; changes made inside the callback (including a
+throwing one) are rolled back before the handler returns. Ticks outside
+the retention window clamp to the nearest record and report
+`'clamped-past'` / `'clamped-future'` on `plugin.lastRewind.status`
+instead of silently returning wrong data.
 
 History is a ring of preallocated binary records (one per tick), so
 steady-state ticks and rewinds allocate nothing. Memory scales with

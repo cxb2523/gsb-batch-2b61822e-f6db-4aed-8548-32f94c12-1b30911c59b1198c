@@ -58,4 +58,25 @@ export class DirtyTracker {
             if (bits !== null && bits !== undefined) bits.fill(0);
         }
     }
+
+    // ——— transactional checkpoint/restore (e.g. lag-compensation rewind) ———
+
+    /** Number of registered component bitmaps (including null slots). */
+    get bitmapCount(): number {
+        return this.bitsByComponent.length;
+    }
+
+    /** Copy one component's dirty bitmap into `target`. */
+    captureBitmap(index: number, target: Uint32Array): void {
+        const bits = this.bitsByComponent[index];
+        if (bits === null || bits === undefined) return;
+        target.set(bits);
+    }
+
+    /** Overwrite one component's dirty bitmap. Null targets stay untouched. */
+    restoreBitmap(index: number, source: Uint32Array): void {
+        const bits = this.bitsByComponent[index];
+        if (bits === null || bits === undefined) return;
+        bits.set(source);
+    }
 }

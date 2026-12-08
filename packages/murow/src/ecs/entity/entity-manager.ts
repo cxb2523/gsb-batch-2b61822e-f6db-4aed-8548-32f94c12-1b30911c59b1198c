@@ -91,4 +91,53 @@ export class EntityManager {
     get aliveBuffer(): Uint32Array {
         return this.alive.denseBuffer;
     }
+
+    // ——— transactional checkpoint/restore (e.g. lag-compensation rewind) ———
+
+    /** Next id a fresh (non-recycled) spawn would consume. */
+    get nextId(): number {
+        return this.nextEntityId;
+    }
+
+    /** Copy the dense alive list into `target` (must hold `maxEntities`). */
+    captureAlive(target: Uint32Array): number {
+        const n = this.alive.size;
+        target.set(this.alive.denseBuffer.subarray(0, n));
+        return n;
+    }
+
+    /**
+     * Compact the free-id ring into `target` in pop order (tail first), so a
+     * restore can rebuild it without reconstructing head/tail bookkeeping.
+     */
+    captureFreeIds(target: Uint32Array): number {
+        let n = 0;
+        for (let i = 0; i < this.freeEntityCount; i++) {
+            target[n++] = this.freeEntityIds[(this.freeEntityTail + i) & this.freeEntityMask]!;
+        }
+        return n;
+    }
+
+    /**
+     * Reset entity lifecycle to a captured state: alive membership, the free-id
+     * ring (rebuilt from the compacted pop-order list), and the fresh-id
+     * frontier. Despawned ids re-enter the free ring and ids spawned since the
+     * checkpoint are rolled back, including any id reuse.
+     */
+    restoreLifecycle(
+        aliveDense: Uint32Array,
+        aliveCount: number,
+        freeIds: Uint32Array,
+        freeCount: number,
+        nextEntityId: number,
+    ): void {
+        this.alive.clear();
+        for (let i = 0; i < aliveCount; i++) this.alive.add(aliveDense[i]!);
+
+        this.freeEntityTail = 0;
+        for (let i = 0; i < freeCount; i++) this.freeEntityIds[i] = freeIds[i]!;
+        this.freeEntityHead = freeCount;
+        this.freeEntityCount = freeCount;
+        this.nextEntityId = nextEntityId;
+    }
 }

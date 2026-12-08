@@ -187,4 +187,45 @@ export class QueryManager {
             if (setHas(qc, entity)) setRemove(qc, entity);
         }
     }
+
+    // ——— transactional checkpoint/restore (e.g. lag-compensation rewind) ———
+
+    /**
+     * Recompute every maintained multi-component query cache from the current
+     * component masks and alive set. Used after a bulk component-state restore
+     * (e.g. a lag-compensation rewind) where cached query contents no longer
+     * match the restored membership. Single-component queries alias the
+     * component member lists directly and need no work here.
+     */
+    rebuildAllQueries(): void {
+        const list = this.queryCacheList;
+        for (let i = 0; i < list.length; i++) {
+            const qc = list[i]!;
+            qc.buffer.length = 0;
+            qc.positions.fill(-1);
+
+            let leadBuf: Uint32Array | Entity[] = this.entityManager.aliveBuffer;
+            let leadLen = this.entityManager.count;
+            const indices = this.maskIndices(qc.mask);
+            for (let k = 0; k < indices.length; k++) {
+                const candidate = this.componentManager.getMembers(indices[k]!).buffer;
+                if (candidate.length < leadLen) {
+                    leadBuf = candidate;
+                    leadLen = candidate.length;
+                }
+            }
+
+            const buffer = qc.buffer;
+            const positions = qc.positions;
+            let writeIdx = 0;
+            for (let j = 0; j < leadLen; j++) {
+                const entity = leadBuf[j]!;
+                if (this.componentManager.matchesComponentMask(entity, qc.mask)) {
+                    positions[entity] = writeIdx;
+                    buffer[writeIdx++] = entity;
+                }
+            }
+            buffer.length = writeIdx;
+        }
+    }
 }
