@@ -67,6 +67,10 @@ export class Editor {
     this.listeners = {};
     this.logs = [];
     this.undoStack = []; this.undoIndex = -1;
+    // Monotonic token of the restored history moment. Bypassed only by content-key
+    // validation in async cache completions; used by probes/telemetry to pair jobs
+    // with the state they were started from.
+    this.stateSeq = 0;
     this.selection = null; // {kind:'object'|'prefab'|'material', id}
     this.matCache = {}; this.meshCache = {}; this.thumbs = {}; this.lastEdit = {}; this.scriptInfo = {};
     this.playing = false; this.paused = false; this.time = 0;
@@ -212,15 +216,188 @@ export class Editor {
     this.scheduleSave();
     if (!opts.silent) this.emit('history', label);
   }
+  /**
+   * Restore one history snapshot as the single source of truth, then reconcile every
+   * DERIVED cache (GPU materials/meshes, thumbnails) with that exact moment.
+   *
+   * The snapshot already contains the complete project (materials + prefabs + scripts +
+   * scene objects with all transforms/refs), so data-level undo/redo is atomic. What a
+   * plain swap misses is the asynchronous derived state: bake/script jobs started for an
+   * older moment can land after the swap and overwrite the restored textures/meshes, and
+   * GPU resources for ids absent from the restored snapshot would leak across repeated
+   * traversals. reconcileCaches() disposes exactly those resources and the job callbacks
+   * re-validate their content key before touching any cache.
+   */
   restore(i) {
     this.undoIndex = i;
     this.project = JSON.parse(this.undoStack[i].snap);
+    this.stateSeq++;
+    // A history jump is a discrete state change: the low-res "live slider" window must
+    // not downgrade the resolution of the restored baked maps.
+    this.lastEdit = {};
     if (this.selection && !this.selectionTarget()) this.selection = null;
+    this.reconcileCaches();
+    // Pump derived work for the restored moment immediately (synchronously enqueues
+    // bakes/regenerations for everything the scene references).
+    try { this.sceneItems(); } catch (e) { console.error('sceneItems after restore failed', e); }
     this.scheduleSave();
+    this.emit('history', this.undoStack[i]?.label);
     this.emit('scene'); this.emit('assets'); this.emit('selection'); this.emit('inspector');
+    this.dirty = true;
   }
   undo() { if (this.undoIndex > 0) { const l = this.undoStack[this.undoIndex].label; this.restore(this.undoIndex - 1); this.log('info', `Undo ${l}`); return true; } return false; }
   redo() { if (this.undoIndex < this.undoStack.length - 1) { this.restore(this.undoIndex + 1); this.log('info', `Redo ${this.undoStack[this.undoIndex].label}`); return true; } return false; }
+
+  /** Content key used for a material thumbnail/cache entry (the whole recipe). */
+  materialKey(m) { return JSON.stringify(m); }
+  /** Composite content key for a prefab thumbnail (params + every referenced recipe + script source/params). */
+  prefabThumbKey(p) {
+    const mats = Object.values(p.materials || {}).map((id) => this.material(id)).filter(Boolean).map((m) => JSON.stringify(m)).join('');
+    return JSON.stringify(p) + mats + (p.params.kind === 'script' ? this.scriptKey(p) : '');
+  }
+  thumbKeyFor(id) {
+    const m = this.material(id);
+    if (m) return this.materialKey(m);
+    const p = this.prefab(id);
+    if (p) return this.prefabThumbKey(p);
+    return null;
+  }
+
+  /**
+   * Bring GPU/thumbnail caches in line with the project currently in `this.project`.
+   * Called after every undo/redo (and available to tests). Rules:
+   *  - cache entry whose asset id is gone from the snapshot → mark dead, dispose its GL
+   *    resources, drop the entry and its thumbnail (this covers redo-of-delete and keeps
+   *    GPU memory flat over repeated delete/undo/redo cycles);
+   *  - live asset whose content key differs → dispose the resident maps/mesh from the
+   *    OTHER history moment and clear the stamped key so the renderer falls back to the
+   *    neutral default until the correct bake lands (never shows the previous old map);
+   *    the in-flight job (if any) stays single-flight and its completion validates key;
+   *  - thumbnail data URLs keyed by exact content are dropped when stale.
+   */
+  reconcileCaches() {
+    if (!this.renderer) return;
+    const liveMats = new Set(this.materials.map((m) => m.id));
+    const livePrefabs = new Set(this.prefabs.map((p) => p.id));
+
+    for (const [id, c] of Object.entries(this.matCache)) {
+      if (!liveMats.has(id)) {
+        c.dead = true;
+        this.renderer.deleteMaterial(c.gpu);
+        delete this.matCache[id];
+        delete this.thumbs[id];
+        continue;
+      }
+      const key = this.materialKey(this.material(id));
+      if (c.key !== key) {
+        this.renderer.deleteMaterial(c.gpu);
+        c.gpu = undefined; c.key = null; c.size = 0; c.baked = undefined; c.want = null;
+        // c.busy may be true for a bake of the old recipe; pumpMaterialBake's completion
+        // checks the live key and pumps the restored recipe when the stale job lands.
+        c.want = { key, size: this.material(id).size || 512 };
+      }
+    }
+
+    for (const [id, c] of Object.entries(this.meshCache)) {
+      if (!livePrefabs.has(id)) {
+        c.dead = true;
+        this.renderer.deleteMesh(c.gpu);
+        delete this.meshCache[id];
+        delete this.thumbs[id];
+        continue;
+      }
+      const p = this.prefab(id);
+      const key = p.params.kind === 'script' ? this.scriptKey(p) : JSON.stringify(p.params);
+      if (c.key !== key) {
+        this.renderer.deleteMesh(c.gpu);
+        c.gpu = undefined; c.key = null; c.raw = undefined; c.error = null; c.errorKey = null;
+        // In-flight script generation re-validates on completion and regenerates the
+        // current key (see scriptMesh). Built-in meshes regenerate synchronously in
+        // meshFor() on the next sceneItems().
+      }
+    }
+
+    for (const [id, t] of Object.entries(this.thumbs)) {
+      const key = this.thumbKeyFor(id);
+      if (key === null || t.key !== key) delete this.thumbs[id];
+    }
+  }
+
+  /**
+   * Wait until all background work for the CURRENT project has converged: the worker
+   * pool and script runner are idle and every live material/prefab cache holds the GPU
+   * resource for its exact current content key. Used by the async MCP undo/redo tools
+   * and by acceptance probes so a captured frame represents the restored moment.
+   * Returns true when converged, false on timeout (callers can still inspect state).
+   */
+  async settleDerived(timeoutMs = 30000) {
+    const t0 = performance.now();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let stable = 0;
+    while (performance.now() - t0 < timeoutMs) {
+      this.dirty = true;
+      try { this.sceneItems(); } catch { /* keep polling */ }
+      for (const m of this.materials) { try { this.gpuMat(m.id); } catch { /* ignore */ } }
+      for (const p of this.prefabs) { try { this.meshFor(p); } catch { /* ignore */ } }
+      const poolsIdle = this.pool.busy === 0 && this.scripts.busy === 0;
+      const matsOk = this.materials.every((m) => { const c = this.matCache[m.id]; return !!c && c.key === this.materialKey(m) && !!c.gpu; });
+      const meshesOk = this.prefabs.every((p) => {
+        const c = this.meshCache[p.id];
+        const key = p.params.kind === 'script' ? this.scriptKey(p) : JSON.stringify(p.params);
+        return !!c && c.key === key && !!c.gpu;
+      });
+      if (poolsIdle && matsOk && meshesOk) {
+        if (++stable >= 3) { await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return true; }
+      } else stable = 0;
+      await sleep(50);
+    }
+    return false;
+  }
+
+  /** Canonical JSON-safe fingerprint of the whole editable state (acceptance oracle). */
+  stateFingerprint() {
+    return {
+      name: this.project.name,
+      counts: {
+        materials: this.materials.length, prefabs: this.prefabs.length, scripts: this.scriptAssets.length,
+        objects: this.objects.length, plants: this.objects.filter((o) => o.type === 'plant').length,
+        danglingRefs: this.danglingReferences().length,
+      },
+      objects: this.objects.map((o) => [o.id, o.name, o.type, o.parent ?? null, !!o.active, o.prefab ?? null, o.position, o.rotation, o.scale]),
+      prefabs: this.prefabs.map((p) => [p.id, p.name, p.params.kind, JSON.stringify(p.params), JSON.stringify(p.materials || {}), p.script ?? null, JSON.stringify(p.script_params || {})]),
+      materials: this.materials.map((m) => [m.id, m.name, m.size, m.roughness, m.metallic, m.normal_strength, m.cutout, !!m.double_sided, JSON.stringify(m.blocks)]),
+      scripts: this.scriptAssets.map((s) => [s.id, s.name, s.source]),
+    };
+  }
+
+  /** Every scene/prefab reference that does not resolve to a live asset (must stay empty). */
+  danglingReferences() {
+    const out = [];
+    for (const o of this.objects) {
+      if (o.type === 'plant' && o.prefab && !this.prefab(o.prefab)) out.push({ kind: 'object-prefab', id: o.id, ref: o.prefab });
+    }
+    for (const p of this.prefabs) {
+      for (const [slot, mid] of Object.entries(p.materials || {})) if (mid && !this.material(mid)) out.push({ kind: 'prefab-material', prefab: p.id, slot, ref: mid });
+      if (p.params.kind === 'script' && p.script && !this.script(p.script)) out.push({ kind: 'prefab-script', prefab: p.id, ref: p.script });
+    }
+    return out;
+  }
+
+  /** Runtime cache/resource telemetry for memory-leak verification. */
+  cacheStats() {
+    return {
+      stateSeq: this.stateSeq,
+      undoStack: this.undoStack.length, undoIndex: this.undoIndex,
+      matCache: Object.keys(this.matCache).length,
+      meshCache: Object.keys(this.meshCache).length,
+      thumbs: Object.keys(this.thumbs).length,
+      matBussy: Object.values(this.matCache).filter((c) => c.busy).length,
+      meshBusy: Object.values(this.meshCache).filter((c) => c.busy).length,
+      poolPending: this.pool?.busy ?? 0,
+      scriptWaiting: this.scripts?.busy ?? 0,
+      dangling: this.danglingReferences().length,
+    };
+  }
   scheduleSave() {
     clearTimeout(this._saveT);
     this._saveT = setTimeout(() => { try { localStorage.setItem(STORE, this.snapshot()); } catch { /* quota or disabled */ } }, 600);
@@ -377,20 +554,39 @@ export class Editor {
     const sc = this.script(pf.script); if (!sc) return null;
     const key = this.scriptKey(pf);
     const c = (this.meshCache[pf.id] ||= {});
-    if (c.key === key) return c.gpu;
+    if (c.key === key && c.gpu) return c.gpu;
     if (!c.busy && c.errorKey !== key) {
       c.busy = true;
+      const pfId = pf.id, scId = sc.id, jobKey = key;
       this.scripts.run(sc.source, pf.script_params || {}, pf.params.seed).then((r) => {
+        // The cache entry was removed (prefab deleted) or replaced: the result has no home.
+        if (this.meshCache[pfId] !== c || c.dead) return;
         c.busy = false;
-        this.scriptInfo[sc.id] = { key: sc.source, params: r.params, description: r.description, error: null };
+        const curPf = this.prefab(pfId);
+        const curKey = curPf && curPf.params.kind === 'script' ? this.scriptKey(curPf) : null;
+        if (!curPf || curKey !== jobKey) {
+          // Generated for a script/parameter moment that is no longer live (edit or
+          // undo/redo moved the project). Discard the mesh and pump the current key.
+          if (curPf) this.scriptMesh(curPf);
+          return;
+        }
+        this.scriptInfo[scId] = { key: sc.source, params: r.params, description: r.description, error: null };
         const mesh = { positions: r.positions, normals: r.normals, uvs: r.uvs, slots: r.slots };
         if (c.gpu) this.renderer.deleteMesh(c.gpu);
-        c.gpu = this.renderer.createMesh(mesh); c.raw = mesh; c.key = key; c.ms = r.ms; c.error = null; c.errorKey = null;
-        r.logs.forEach((l) => this.log('info', `[${sc.name}] ${l}`));
-        this.dirty = true; this.emit('mesh', pf.id);
+        c.gpu = this.renderer.createMesh(mesh); c.raw = mesh; c.key = jobKey; c.ms = r.ms; c.error = null; c.errorKey = null;
+        r.logs.forEach((l) => this.log('info', `[${this.script(scId)?.name || scId}] ${l}`));
+        this.dirty = true; this.emit('mesh', pfId);
       }).catch((e) => {
-        c.busy = false; c.errorKey = key; c.error = e.message + (e.line ? ` (line ${e.line})` : '');
-        this.log('error', `Script ${sc.name}: ${c.error}`); this.emit('mesh', pf.id);
+        if (this.meshCache[pfId] !== c || c.dead) return;
+        c.busy = false;
+        const curPf = this.prefab(pfId);
+        const curKey = curPf && curPf.params.kind === 'script' ? this.scriptKey(curPf) : null;
+        if (curPf && curKey === jobKey) {
+          c.errorKey = jobKey; c.error = e.message + (e.line ? ` (line ${e.line})` : '');
+          this.log('error', `Script ${this.script(scId)?.name || scId}: ${c.error}`); this.emit('mesh', pfId);
+        } else if (curPf) {
+          this.scriptMesh(curPf);
+        }
       });
     }
     return c.gpu || null;
@@ -411,8 +607,13 @@ export class Editor {
     const mi = this.materials.findIndex((m) => m.id === id);
     if (mi >= 0) {
       const m = this.materials[mi]; this.materials.splice(mi, 1);
+      // Strip every reference in the SAME committed state so the post-delete snapshot
+      // (and a later redo of this deletion) has no dangling material refs. The pre-delete
+      // snapshot kept by undo still contains both the material and its references.
       for (const p of this.prefabs) for (const k of Object.keys(p.materials)) if (p.materials[k] === id) delete p.materials[k];
-      this.renderer.deleteMaterial(this.matCache[id]?.gpu); delete this.matCache[id];
+      const mc = this.matCache[id];
+      if (mc) { mc.dead = true; this.renderer?.deleteMaterial(mc.gpu); }
+      delete this.matCache[id]; delete this.thumbs[id];
       if (this.selection?.id === id) this.selection = null;
       this.commit(`Delete ${m.name}`); this.emit('assets'); this.emit('inspector'); return true;
     }
@@ -427,7 +628,9 @@ export class Editor {
       const p = this.prefabs[pi]; this.prefabs.splice(pi, 1);
       const inst = this.objects.filter((o) => o.prefab === id);
       for (const o of inst) { o.type = 'empty'; delete o.prefab; }
-      this.renderer.deleteMesh(this.meshCache[id]?.gpu); delete this.meshCache[id];
+      const mc = this.meshCache[id];
+      if (mc) { mc.dead = true; this.renderer?.deleteMesh(mc.gpu); }
+      delete this.meshCache[id]; delete this.thumbs[id];
       if (this.selection?.id === id) this.selection = null;
       this.commit(`Delete ${p.name}`); this.emit('assets'); this.emit('scene'); this.emit('inspector'); return true;
     }
@@ -547,27 +750,67 @@ export class Editor {
     return c.gpu;
   }
 
-  /** Returns current GPU material (possibly stale) and schedules a worker bake if needed. */
+  /**
+   * Returns the current GPU material for `id` (a correct recipe bake, possibly at a
+   * lower resolution while an upgrade is in flight) and ensures the bake for the live
+   * material recipe is scheduled exactly once per cache entry.
+   *
+   * Coherence contract for undo/redo (and rapid slider edits):
+   *  - one outstanding bake per material entry (single-flight); newer requests only
+   *    update `c.want`, so history traversals never flood the worker pool;
+   *  - a completed bake is uploaded ONLY when its recipe key still equals the live
+   *    material (i.e. the currently restored history moment). A result from an older
+   *    recipe is discarded and the current recipe is pumped immediately — a late bake
+   *    can never overwrite the restored maps or land on another material;
+   *  - when reconcileCaches() evicted the resident maps, c.gpu is undefined and the
+   *    renderer binds its neutral default instead of sampling the previous moment.
+   */
   gpuMat(id, cap = 0) {
     const m = this.material(id); if (!m) return undefined;
-    const key = JSON.stringify(m);
+    const key = this.materialKey(m);
     const c = (this.matCache[id] ||= { key: null, size: 0 });
     const live = performance.now() - (this.lastEdit[id] || 0) < 400;
     let want = live ? Math.min(128, m.size) : m.size;
     if (cap) want = Math.min(want, cap);
-    const have = c.key === key ? c.size : 0;
-    if (have < want && !c.busy) {
-      c.busy = true;
-      this.pool.run('bake', { json: key, size: want }).then((res) => {
-        c.busy = false;
-        const cur = this.material(id); if (!cur) return;
-        this.renderer.deleteMaterial(c.gpu);
-        c.gpu = this.renderer.createMaterial(res, JSON.parse(key));
-        c.key = key; c.size = want; c.baked = res;
-        this.dirty = true; this.emit('baked', id);
-      }).catch((e) => { c.busy = false; c.key = key; c.size = want; this.log('error', `Bake ${m.name}: ${e.message}`); });
-    }
+    c.want = { key, size: want };
+    this.pumpMaterialBake(id, c);
     return c.gpu;
+  }
+
+  /** Start the coalesced bake described by c.want, validating the result on arrival. */
+  pumpMaterialBake(id, c) {
+    if (c.busy || c.dead) return;
+    const w = c.want;
+    if (!w) return;
+    // Resident maps already match this exact recipe at (at least) the wanted resolution.
+    if (c.key === w.key && c.size >= w.size) { c.want = null; return; }
+    c.busy = true;
+    const jobKey = w.key, jobSize = w.size;
+    this.pool.run('bake', { json: jobKey, size: jobSize }).then((res) => {
+      // Entry was deleted (asset deleted + its cache dropped): the result has no home.
+      if (this.matCache[id] !== c || c.dead) return;
+      c.busy = false;
+      const cur = this.material(id);
+      const curKey = cur ? this.materialKey(cur) : null;
+      if (!cur || curKey !== jobKey) {
+        // This bake was made for a recipe that is no longer the live history moment
+        // (an edit or undo/redo moved the project). Never upload it; pump the live one.
+        this.pumpMaterialBake(id, c);
+        return;
+      }
+      // Same recipe: upload the maps. Even if a higher resolution is now wanted, the
+      // maps are correct for this material and the follow-up pump upgrades resolution.
+      this.renderer.deleteMaterial(c.gpu);
+      c.gpu = this.renderer.createMaterial(res, JSON.parse(jobKey));
+      c.key = jobKey; c.size = jobSize; c.baked = res;
+      this.dirty = true; this.emit('baked', id);
+      this.pumpMaterialBake(id, c);
+    }).catch((e) => {
+      if (this.matCache[id] !== c || c.dead) return;
+      c.busy = false;
+      this.log('error', `Bake ${this.material(id)?.name || id}: ${e.message}`);
+      this.pumpMaterialBake(id, c);
+    });
   }
 
   /** Build draw items for the scene. */
@@ -588,7 +831,7 @@ export class Editor {
   processThumbs() {
     if (!this.renderer) return false;
     for (const m of this.materials) {
-      const key = JSON.stringify(m);
+      const key = this.materialKey(m);
       if (this.thumbs[m.id]?.key === key) continue;
       const g = this.gpuMat(m.id, 256);
       const c = this.matCache[m.id];
@@ -600,7 +843,7 @@ export class Editor {
     }
     for (const p of this.prefabs) {
       const mats = Object.values(p.materials).map((id) => this.material(id)).filter(Boolean);
-      const key = JSON.stringify(p) + mats.map((m) => JSON.stringify(m)).join('') + (p.params.kind === 'script' ? this.scriptKey(p) : '');
+      const key = this.prefabThumbKey(p);
       if (this.thumbs[p.id]?.key === key) continue;
       const mesh = this.meshFor(p);
       if (!mesh || (p.params.kind === 'script' && this.meshCache[p.id]?.key !== this.scriptKey(p))) continue;

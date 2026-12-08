@@ -74,9 +74,9 @@ export class UI {
   init() {
     this.buildMenubar(); this.buildToolbar(); this.buildHierarchy(); this.buildView(); this.buildInspector(); this.buildBottom(); this.buildSplitters(); this.bindKeys();
     const ed = this.ed;
-    ed.on('scene', () => this.renderHierarchy());
-    ed.on('selection', () => { this.renderHierarchy(); this.renderProjectGrid(); });
-    ed.on('assets', () => { this.renderProjectGrid(); });
+    ed.on('scene', () => this.scheduleHierarchy());
+    ed.on('selection', () => { this.scheduleHierarchy(); this.scheduleProjectGrid(); });
+    ed.on('assets', () => { this.scheduleProjectGrid(); });
     ed.on('inspector', () => this.renderInspector());
     ed.on('transform', (id) => this.syncTransform(id));
     ed.on('console', () => { this.renderConsole(); this.renderStatus(); });
@@ -93,6 +93,16 @@ export class UI {
     ed.on('busy', (msg) => { this.busy = msg; this.renderStatus(); });
     ed.on('mcp', () => { if (this.bottomTab === 'mcp') this.renderMCPActivity(); this.pulseMCP(); });
     this.renderHierarchy(); this.renderInspector(); this.renderProjectGrid(); this.renderConsole(); this.renderStatus();
+  }
+
+  /** Coalesce bursty scene/selection events (one undo/redo emits several) into one rebuild per frame. */
+  scheduleHierarchy() {
+    if (this._hierRAF) return;
+    this._hierRAF = requestAnimationFrame(() => { this._hierRAF = 0; this.renderHierarchy(); });
+  }
+  scheduleProjectGrid() {
+    if (this._gridRAF) return;
+    this._gridRAF = requestAnimationFrame(() => { this._gridRAF = 0; this.renderProjectGrid(); });
   }
 
   // ================================================================ menus
@@ -259,10 +269,11 @@ export class UI {
   renderHierarchy() {
     const ed = this.ed, body = this.hierBody; if (!body) return;
     const scroll = body.scrollTop; body.innerHTML = '';
+    const frag = document.createDocumentFragment();
     const sceneRow = h('div', { class: 'row scene' }, h('span', { class: 'arrow' }, '▼'), h('span', { html: ICON.scene }), h('span', { class: 'name' }, ed.project.scene.name), h('span', { class: 'pf-arrow', html: ICON.kebab }));
     sceneRow.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('text/runeflora-object')) { e.preventDefault(); } });
     sceneRow.addEventListener('drop', (e) => { const id = e.dataTransfer.getData('text/runeflora-object'); if (id) { e.preventDefault(); ed.setParent(id, null); } });
-    body.append(sceneRow);
+    frag.append(sceneRow);
     const q = this.hierSearch;
     const walk = (parent, depth) => {
       for (const o of ed.children(parent)) {
@@ -291,11 +302,12 @@ export class UI {
           const pf = e.dataTransfer.getData('text/runeflora-prefab');
           if (pf) { const n = ed.instantiate(pf, { parent: o.id }); ed.select('object', n.id); }
         });
-        body.append(row);
+        frag.append(row);
         if (open || q) walk(o.id, depth + 1);
       }
     };
     walk(null, 1);
+    body.append(frag);
     body.scrollTop = scroll;
   }
 
