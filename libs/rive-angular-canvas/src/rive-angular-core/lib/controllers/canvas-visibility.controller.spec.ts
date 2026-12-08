@@ -45,9 +45,104 @@ describe('CanvasVisibilityController', () => {
 
     emit(false);
     expect(rive.stopRendering).toHaveBeenCalledTimes(1);
+    expect(controller.isSuspended).toBe(true);
 
     emit(true);
     expect(rive.startRendering).toHaveBeenCalledTimes(1);
+    expect(controller.isSuspended).toBe(false);
+  });
+
+  it('keeps stop/start calls balanced across repeated off-screen/on-screen rounds', () => {
+    controller.start();
+
+    for (let round = 0; round < 50; round++) {
+      // Duplicate hidden notifications (IntersectionObserver can redeliver)
+      emit(false);
+      emit(false);
+      emit(true);
+    }
+
+    expect(rive.stopRendering).toHaveBeenCalledTimes(50);
+    expect(rive.startRendering).toHaveBeenCalledTimes(50);
+  });
+
+  it('does not stop rendering twice for consecutive hidden notifications', () => {
+    controller.start();
+
+    emit(false);
+    emit(false);
+    emit(false);
+
+    expect(rive.stopRendering).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start rendering twice for consecutive visible notifications', () => {
+    controller.start();
+
+    emit(true);
+    emit(true);
+    emit(true);
+
+    expect(rive.startRendering).not.toHaveBeenCalled();
+
+    emit(false);
+    emit(true);
+    emit(true);
+
+    expect(rive.startRendering).toHaveBeenCalledTimes(1);
+  });
+
+  it('suspends a fresh instance created while off-screen and resumes it once', () => {
+    // Host swaps the live Rive instance through the getRive closure
+    let current = rive;
+    controller = new CanvasVisibilityController({
+      canvas,
+      elementObserver: observer,
+      getRive: () => current,
+    });
+    controller.start();
+    emit(false);
+    expect(rive.stopRendering).toHaveBeenCalledTimes(1);
+
+    // A brand-new Rive instance replaces the old one during the hidden phase
+    const freshRive = {
+      startRendering: jest.fn(),
+      stopRendering: jest.fn(),
+    };
+    current = freshRive;
+    controller.reapplyToInstance();
+    expect(freshRive.stopRendering).toHaveBeenCalledTimes(1);
+    expect(freshRive.startRendering).not.toHaveBeenCalled();
+
+    // A second reapplication stays balanced (still one suspension phase)
+    controller.reapplyToInstance();
+    expect(freshRive.stopRendering).toHaveBeenCalledTimes(2);
+
+    // Becoming visible resumes exactly once
+    emit(true);
+    expect(freshRive.startRendering).toHaveBeenCalledTimes(1);
+    emit(true);
+    expect(freshRive.startRendering).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not touch a fresh instance created while visible', () => {
+    let current = rive;
+    controller = new CanvasVisibilityController({
+      canvas,
+      elementObserver: observer,
+      getRive: () => current,
+    });
+    controller.start();
+    const freshRive = {
+      startRendering: jest.fn(),
+      stopRendering: jest.fn(),
+    };
+    current = freshRive;
+
+    controller.reapplyToInstance();
+
+    expect(freshRive.stopRendering).not.toHaveBeenCalled();
+    expect(freshRive.startRendering).not.toHaveBeenCalled();
   });
 
   it('retests a zero-width hidden canvas and resumes if it is on screen', () => {
@@ -66,6 +161,7 @@ describe('CanvasVisibilityController', () => {
 
     jest.advanceTimersByTime(10);
     expect(rive.startRendering).toHaveBeenCalledTimes(1);
+    expect(controller.isSuspended).toBe(false);
   });
 
   it('does not retest when the canvas has a real size', () => {
@@ -84,6 +180,7 @@ describe('CanvasVisibilityController', () => {
 
     expect(observer.removeCallback).toHaveBeenCalledWith(canvas);
     expect(rive.startRendering).toHaveBeenCalledTimes(1);
+    expect(controller.isSuspended).toBe(false);
   });
 
   it('stop() does not touch rendering when it never paused it', () => {
@@ -115,6 +212,7 @@ describe('CanvasVisibilityController', () => {
 
     expect(() => emit(false)).not.toThrow();
     expect(() => controller.stop()).not.toThrow();
+    expect(() => controller.reapplyToInstance()).not.toThrow();
   });
 
   it('can be restarted after stop()', () => {

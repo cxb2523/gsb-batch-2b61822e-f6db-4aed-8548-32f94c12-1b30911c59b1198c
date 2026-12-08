@@ -18,6 +18,12 @@ export interface CanvasVisibilityControllerOptions {
 /**
  * Pauses rendering while the canvas is outside the viewport and resumes it
  * when it becomes visible again.
+ *
+ * The controller keeps an explicit suspension flag so that:
+ * - every render stop is paired with exactly one render start (and vice versa);
+ * - a Rive instance created while the canvas is off-screen starts suspended,
+ *   instead of rendering until its first intersection notification;
+ * - replacing the Rive instance never leaves rendering in an unknown state.
  */
 export class CanvasVisibilityController {
   readonly #canvas: HTMLCanvasElement;
@@ -25,7 +31,8 @@ export class CanvasVisibilityController {
   readonly #getRive: () => RenderToggle | null;
 
   #started = false;
-  #pausedByObserver = false;
+  /** True while the canvas is known to be outside the viewport. */
+  #suspended = false;
   #retestTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: CanvasVisibilityControllerOptions) {
@@ -56,23 +63,48 @@ export class CanvasVisibilityController {
       this.#elementObserver.removeCallback(this.#canvas);
     }
 
-    if (this.#pausedByObserver) {
-      this.#pausedByObserver = false;
+    if (this.#suspended) {
+      this.#suspended = false;
       this.#getRive()?.startRendering();
+    }
+  }
+
+  /**
+   * Whether rendering is currently suspended because the canvas is off-screen.
+   */
+  public get isSuspended(): boolean {
+    return this.#suspended;
+  }
+
+  /**
+   * Re-apply the current suspension state against the live Rive instance
+   * (resolved through {@link CanvasVisibilityControllerOptions.getRive}).
+   *
+   * Called whenever the host swaps its Rive instance: an instance created
+   * while the canvas is off-screen must stay suspended until the canvas
+   * becomes visible again. While visible this is a no-op.
+   */
+  public reapplyToInstance(): void {
+    if (this.#suspended) {
+      this.#getRive()?.stopRendering();
     }
   }
 
   #onIntersectionChange(entry: IntersectionObserverEntry): void {
     if (entry.isIntersecting) {
-      // Canvas is visible - start rendering
-      this.#getRive()?.startRendering();
-      this.#pausedByObserver = false;
+      // Canvas is visible - start rendering (only if we had paused it)
+      if (this.#suspended) {
+        this.#suspended = false;
+        this.#getRive()?.startRendering();
+      }
       return;
     }
 
-    // Canvas is not visible - stop rendering
-    this.#getRive()?.stopRendering();
-    this.#pausedByObserver = true;
+    // Canvas is not visible - stop rendering (only once per hidden phase)
+    if (!this.#suspended) {
+      this.#suspended = true;
+      this.#getRive()?.stopRendering();
+    }
 
     // Workaround for Chrome bug with insertBefore:
     // retest after 10ms if boundingClientRect.width is 0
@@ -84,7 +116,7 @@ export class CanvasVisibilityController {
 
   #retest(): void {
     this.#retestTimeoutId = null;
-    if (!this.#pausedByObserver) return;
+    if (!this.#suspended) return;
 
     const rect = this.#canvas.getBoundingClientRect();
     const isIntersecting =
@@ -96,10 +128,9 @@ export class CanvasVisibilityController {
       rect.left < (window.innerWidth || document.documentElement.clientWidth) &&
       rect.right > 0;
 
-    const rive = this.#getRive();
-    if (isIntersecting && rive) {
-      rive.startRendering();
-      this.#pausedByObserver = false;
+    if (isIntersecting) {
+      this.#suspended = false;
+      this.#getRive()?.startRendering();
     }
   }
 

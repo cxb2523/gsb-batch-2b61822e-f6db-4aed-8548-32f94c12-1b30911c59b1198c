@@ -1,6 +1,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { RiveCanvasComponent } from './rive-canvas.component';
-import { ElementObserver } from '../utils';
+import { ElementObserver, RIVE_RUNTIME_CONFIG } from '../utils';
+import { ensureRiveRuntimeReady } from '../utils/rive-runtime';
 import {
   Rive,
   RiveFile,
@@ -57,6 +58,11 @@ jest.mock('@rive-app/webgl2', () => ({
     awaitInstance: jest.fn().mockResolvedValue(undefined),
     setWasmUrl: jest.fn(),
   },
+}));
+
+// Controllable runtime readiness for the deferred-runtime test cases.
+jest.mock('../utils/rive-runtime', () => ({
+  ensureRiveRuntimeReady: jest.fn(),
 }));
 
 // Mock IntersectionObserver
@@ -1724,6 +1730,406 @@ describe('RiveCanvasComponent', () => {
           done();
         }, 0);
       }, 0);
+    });
+  });
+
+  describe('Rapid source switching, viewport suspension and teardown', () => {
+    interface TrackedRive {
+      instance: {
+        cleanup: jest.Mock;
+        play: jest.Mock;
+        pause: jest.Mock;
+        stop: jest.Mock;
+        reset: jest.Mock;
+        resizeDrawingSurfaceToCanvas: jest.Mock;
+        startRendering: jest.Mock;
+        stopRendering: jest.Mock;
+        stateMachineInputs: jest.Mock;
+        viewModelCount: number;
+        artboardNames: unknown[];
+        animationNames: unknown[];
+        stateMachineNames: unknown[];
+      };
+      config: {
+        src?: string;
+        onLoad: () => void;
+        onLoadError: (error?: unknown) => void;
+        onPlay: () => void;
+        onPause: () => void;
+        onStop: () => void;
+        onLoop: (event: unknown) => void;
+        onAdvance: (event: unknown) => void;
+        onStateChange: (event: unknown) => void;
+        onRiveEvent: (event: unknown) => void;
+      };
+    }
+
+    let created: TrackedRive[];
+    let emitIntersection: (isIntersecting: boolean, width?: number) => void;
+    let registerSpy: jest.SpyInstance;
+    let removeSpy: jest.SpyInstance;
+
+    const makeTrackedRive = (): TrackedRive['instance'] => ({
+      cleanup: jest.fn(),
+      play: jest.fn(),
+      pause: jest.fn(),
+      stop: jest.fn(),
+      reset: jest.fn(),
+      resizeDrawingSurfaceToCanvas: jest.fn(),
+      startRendering: jest.fn(),
+      stopRendering: jest.fn(),
+      stateMachineInputs: jest.fn(() => []),
+      viewModelCount: 0,
+      artboardNames: [],
+      animationNames: [],
+      stateMachineNames: [],
+    });
+
+    beforeEach(() => {
+      created = [];
+      (Rive as jest.MockedClass<typeof Rive>).mockImplementation(
+        (config: any) => {
+          const tracked: TrackedRive = {
+            instance: makeTrackedRive(),
+            config,
+          };
+          created.push(tracked);
+          return tracked.instance as unknown as Rive;
+        },
+      );
+
+      // Capture the visibility callback the component registers with the
+      // singleton ElementObserver, so tests can drive visibility changes.
+      let visibilityCallback:
+        | ((entry: IntersectionObserverEntry) => void)
+        | null = null;
+      const elementObserver = TestBed.inject(ElementObserver);
+      registerSpy = jest
+        .spyOn(elementObserver, 'registerCallback')
+        .mockImplementation((element, callback) => {
+          visibilityCallback = callback;
+        });
+      removeSpy = jest.spyOn(elementObserver, 'removeCallback');
+
+      emitIntersection = (isIntersecting: boolean, width = 100): void => {
+        visibilityCallback?.({
+          isIntersecting,
+          boundingClientRect: { width },
+        } as IntersectionObserverEntry);
+      };
+    });
+
+    afterEach(() => {
+      registerSpy?.mockRestore();
+      removeSpy?.mockRestore();
+    });
+
+    it('keeps only the latest requested animation after 30 rapid switches', () => {
+      fixture.componentRef.setInput('src', 'src-0.riv');
+      fixture.detectChanges();
+
+      for (let i = 1; i <= 30; i++) {
+        fixture.componentRef.setInput('src', `src-${i}.riv`);
+        fixture.detectChanges();
+      }
+
+      // One instance per request, but every superseded one is released...
+      expect(created).toHaveLength(31);
+      const last = created[30];
+      expect(last.config.src).toBe('src-30.riv');
+      for (let i = 0; i < 30; i++) {
+        expect(created[i].instance.cleanup).toHaveBeenCalledTimes(1);
+      }
+      // ...the last one stays alive and is the publicly exposed instance.
+      expect(last.instance.cleanup).not.toHaveBeenCalled();
+      expect(component.riveInstance()).toBe(last.instance);
+      expect(Rive).toHaveBeenCalledTimes(31);
+    });
+
+    it('drops late callbacks from superseded instances so state matches the last one', (done) => {
+      const playEvents = jest.fn();
+      const pauseEvents = jest.fn();
+      const loadedEvents = jest.fn();
+      component.animationPlay.subscribe(playEvents);
+      component.animationPause.subscribe(pauseEvents);
+      component.loaded.subscribe(loadedEvents);
+
+      fixture.componentRef.setInput('src', 'first.riv');
+      fixture.detectChanges();
+      const first = created[0];
+
+      fixture.componentRef.setInput('src', 'second.riv');
+      fixture.detectChanges();
+      const second = created[1];
+
+      // The stale instance finishes loading and emits playback events late.
+      first.config.onLoad();
+      first.config.onPlay();
+      first.config.onPause();
+      first.config.onLoop({ type: EventType.Loop });
+      first.config.onAdvance({ type: EventType.Advance });
+      first.config.onRiveEvent({ type: EventType.RiveEvent });
+      first.config.onStateChange({ type: EventType.StateChange });
+
+      // The current instance loads and plays normally.
+      second.config.onLoad();
+      second.config.onPlay();
+
+      setTimeout(() => {
+        expect(loadedEvents).toHaveBeenCalledTimes(1);
+        expect(playEvents).toHaveBeenCalledTimes(1);
+        expect(pauseEvents).not.toHaveBeenCalled();
+        expect(component.isPlaying()).toBe(true);
+        expect(component.isPaused()).toBe(false);
+        expect(component.isLoaded()).toBe(true);
+        expect(component.riveInstance()).toBe(second.instance);
+
+        // A late load error from the stale request must not surface either.
+        first.config.onLoadError(new Error('boom'));
+        setTimeout(() => {
+          expect(component.isLoaded()).toBe(true);
+          done();
+        }, 0);
+      }, 0);
+    });
+
+    it('keeps a constant number of live instances while switching 30 times', () => {
+      let maxLive = 0;
+      const live = new Set<unknown>();
+
+      (Rive as jest.MockedClass<typeof Rive>).mockImplementation(
+        (config: any) => {
+          const tracked: TrackedRive = {
+            instance: makeTrackedRive(),
+            config,
+          };
+          const rawCleanup = tracked.instance.cleanup;
+          tracked.instance.cleanup.mockImplementation(() => {
+            live.delete(tracked.instance);
+            rawCleanup();
+          });
+          created.push(tracked);
+          live.add(tracked.instance);
+          maxLive = Math.max(maxLive, live.size);
+          return tracked.instance as unknown as Rive;
+        },
+      );
+
+      fixture.componentRef.setInput('src', 'src-0.riv');
+      fixture.detectChanges();
+      for (let i = 1; i <= 30; i++) {
+        fixture.componentRef.setInput('src', `src-${i}.riv`);
+        fixture.detectChanges();
+      }
+
+      // At no point do two instances coexist: the old one is released before
+      // the new one is attached.
+      expect(maxLive).toBe(1);
+      expect(live.size).toBe(1);
+      expect(live.has(created[30].instance)).toBe(true);
+    });
+
+    it('keeps a new instance suspended when the source changes while off-screen', () => {
+      fixture.componentRef.setInput('src', 'visible.riv');
+      fixture.detectChanges();
+      const first = created[0];
+
+      // Canvas leaves the viewport: rendering stops exactly once.
+      emitIntersection(false);
+      expect(first.instance.stopRendering).toHaveBeenCalledTimes(1);
+      expect(first.instance.startRendering).not.toHaveBeenCalled();
+
+      // Switch source while still off-screen.
+      fixture.componentRef.setInput('src', 'hidden.riv');
+      fixture.detectChanges();
+      const second = created[1];
+
+      // The new instance is created with autoplay but must not render.
+      expect(second.instance.stopRendering).toHaveBeenCalledTimes(1);
+      expect(second.instance.startRendering).not.toHaveBeenCalled();
+
+      // It must still be suspended after it finishes loading.
+      second.config.onLoad();
+      fixture.detectChanges();
+      expect(second.instance.startRendering).not.toHaveBeenCalled();
+
+      // Back on screen: exactly one resume, no duplicate render starts.
+      emitIntersection(true);
+      expect(second.instance.startRendering).toHaveBeenCalledTimes(1);
+      emitIntersection(true);
+      expect(second.instance.startRendering).toHaveBeenCalledTimes(1);
+    });
+
+    it('balances stop/start rendering calls across 50 off-screen/on-screen rounds', () => {
+      fixture.componentRef.setInput('src', 'rounds.riv');
+      fixture.detectChanges();
+      const rive = created[0].instance;
+
+      for (let round = 0; round < 50; round++) {
+        emitIntersection(false);
+        emitIntersection(true);
+      }
+
+      expect(rive.stopRendering).toHaveBeenCalledTimes(50);
+      expect(rive.startRendering).toHaveBeenCalledTimes(50);
+    });
+
+    it('balances rendering calls across 50 rounds with a source switch mid-round', () => {
+      fixture.componentRef.setInput('src', 'before.riv');
+      fixture.detectChanges();
+      const first = created[0];
+
+      emitIntersection(false); // round 1 hidden
+
+      fixture.componentRef.setInput('src', 'after.riv');
+      fixture.detectChanges();
+      const second = created[1];
+      // The fresh instance inherits the ongoing suspension immediately.
+      expect(second.instance.stopRendering).toHaveBeenCalledTimes(1);
+
+      for (let round = 0; round < 49; round++) {
+        emitIntersection(true);
+        emitIntersection(false);
+      }
+      emitIntersection(true); // end visible
+
+      // Old instance: one stop, never resumed (it was destroyed while hidden).
+      expect(first.instance.stopRendering).toHaveBeenCalledTimes(1);
+      expect(first.instance.startRendering).not.toHaveBeenCalled();
+      // New instance: one inherited stop plus 49 observer stops; every visible
+      // phase resumes exactly once, and the final state is rendering.
+      expect(second.instance.stopRendering).toHaveBeenCalledTimes(50);
+      expect(second.instance.startRendering).toHaveBeenCalledTimes(50);
+    });
+
+    it('releases instance, observer and timers on destroy without stray events', (done) => {
+      fixture.componentRef.setInput('src', 'teardown.riv');
+      fixture.detectChanges();
+      const only = created[0];
+
+      fixture.destroy();
+
+      expect(only.instance.cleanup).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+
+      // Nothing the dead instance does afterwards may reach the component.
+      only.config.onLoad();
+      only.config.onLoadError(new Error('late'));
+      only.config.onPlay();
+      only.config.onPause();
+      only.config.onStop();
+      only.config.onAdvance({ type: EventType.Advance });
+
+      setTimeout(() => {
+        expect(component.isPlaying()).toBe(false);
+        expect(component.isPaused()).toBe(false);
+        expect(component.isLoaded()).toBe(false);
+        expect(component.riveInstance()).toBeNull();
+        done();
+      }, 0);
+    });
+
+    it('tolerates repeated destroy and source-clear operations without accumulation', () => {
+      fixture.componentRef.setInput('src', 'a.riv');
+      fixture.detectChanges();
+      expect(registerSpy).toHaveBeenCalledTimes(1);
+
+      // Clearing the source tears down the instance but keeps the observer
+      // registered for the next source.
+      fixture.componentRef.setInput('src', undefined);
+      fixture.detectChanges();
+      expect(created[0].instance.cleanup).toHaveBeenCalledTimes(1);
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      // A new source creates exactly one replacement instance and must not
+      // re-register the observer.
+      fixture.componentRef.setInput('src', 'b.riv');
+      fixture.detectChanges();
+      expect(created).toHaveLength(2);
+      expect(registerSpy).toHaveBeenCalledTimes(1);
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      fixture.destroy();
+      expect(created[1].instance.cleanup).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+
+      // Destroying again must not throw or touch the observer a second time.
+      expect(() => fixture.destroy()).not.toThrow();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('releases an instance whose runtime becomes ready only after destruction', async () => {
+      // Defer runtime readiness so Rive construction happens in a later
+      // microtask, then destroy the component before it resolves.
+      let resolveRuntime: () => void = () => undefined;
+      const deferred = new Promise<void>((resolve) => {
+        resolveRuntime = resolve;
+      });
+      (ensureRiveRuntimeReady as jest.Mock).mockReturnValue(deferred);
+
+      await TestBed.resetTestingModule();
+      TestBed.configureTestingModule({
+        imports: [RiveCanvasComponent],
+        providers: [{ provide: RIVE_RUNTIME_CONFIG, useValue: { lazy: true } }],
+      }).compileComponents();
+      const deferredFixture = TestBed.createComponent(RiveCanvasComponent);
+      const deferredComponent = deferredFixture.componentInstance;
+
+      deferredFixture.componentRef.setInput('src', 'async.riv');
+      deferredFixture.detectChanges();
+
+      // No instance exists while the runtime is still initializing.
+      expect(created).toHaveLength(0);
+      deferredFixture.destroy();
+
+      // Runtime becomes ready after teardown: construction must be skipped
+      // entirely (and certainly no instance attached).
+      resolveRuntime();
+      await deferred;
+      await Promise.resolve();
+
+      expect(created).toHaveLength(0);
+      expect(deferredComponent.riveInstance()).toBeNull();
+    });
+
+    it('never attaches a stale instance when two deferred loads resolve out of order', async () => {
+      let resolveFirst: () => void = () => undefined;
+      const firstRuntime = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+      let resolveSecond: () => void = () => undefined;
+      const secondRuntime = new Promise<void>((resolve) => {
+        resolveSecond = resolve;
+      });
+      (ensureRiveRuntimeReady as jest.Mock)
+        .mockReturnValueOnce(firstRuntime)
+        .mockReturnValueOnce(secondRuntime);
+
+      await TestBed.resetTestingModule();
+      TestBed.configureTestingModule({
+        imports: [RiveCanvasComponent],
+        providers: [{ provide: RIVE_RUNTIME_CONFIG, useValue: { lazy: true } }],
+      }).compileComponents();
+      const deferredFixture = TestBed.createComponent(RiveCanvasComponent);
+      const deferredComponent = deferredFixture.componentInstance;
+
+      deferredFixture.componentRef.setInput('src', 'first.riv');
+      deferredFixture.detectChanges();
+      deferredFixture.componentRef.setInput('src', 'second.riv');
+      deferredFixture.detectChanges();
+
+      // The older runtime resolves last: its construction must be skipped.
+      resolveSecond();
+      await secondRuntime;
+      await Promise.resolve();
+      expect(created).toHaveLength(1);
+      expect(created[0].config.src).toBe('second.riv');
+
+      resolveFirst();
+      await firstRuntime;
+      await Promise.resolve();
+      expect(created).toHaveLength(1);
+      expect(deferredComponent.riveInstance()).toBe(created[0].instance);
     });
   });
 });
