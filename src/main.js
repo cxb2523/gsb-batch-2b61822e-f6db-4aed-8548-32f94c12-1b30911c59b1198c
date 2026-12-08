@@ -191,6 +191,9 @@ class App {
 	#lastFrame = performance.now();
 	#lastCamera = this.camera.snapshot();
 	#lastHud = 0;
+	/** Body count/thread count last pushed to the HUD immediately (between full refreshes). */
+	#hudBodiesShown = -1;
+	#hudThreadsShown = -1;
 	/** Running totals behind the frame and step rates in the stats. */
 	#framesDrawn = 0;
 	#stepsApplied = 0;
@@ -1091,7 +1094,12 @@ class App {
 		this.#requestPhysics(elapsed);
 		const steps = this.client.takeStepsApplied();
 		this.#stepsApplied += steps;
+		// Merge lineage arrives with the frame: retarget selection/follow exactly and
+		// refresh the panel before anything is drawn this frame.
+		this.#consumeMergeLineage();
 		this.#trackSelection();
+		this.#syncHudCounts();
+		this.#reconcileEnergy();
 		const focus = this.#followCamera();
 
 		if (this.renderer.lost && now >= this.#retryRendererAt) {
@@ -1246,8 +1254,48 @@ class App {
 	}
 
 	/**
+	 * Applies the merge lineage carried by the latest physics frames. When the
+	 * inspected body (or the camera's selected target) was absorbed, the selection is
+	 * retargeted to the exact merge result in the same frame and the inspector is
+	 * repainted immediately; the client has already stitched the new body's trail
+	 * anchor to the parents' mass-weighted centre-of-mass path.
+	 */
+	#consumeMergeLineage() {
+		const merges = this.client.takeMerges();
+		if (merges.length === 0) return;
+		// The identity set changed: ask the next physics request for fresh energy
+		// diagnostics so the drift baseline is restarted without waiting a HUD tick.
+		this.#wantDiagnostics = true;
+		for (const merge of merges) {
+			if (this.selectedId === null || !merge.parents.includes(this.selectedId)) continue;
+			this.selectedId = merge.id;
+			const heir = this.#bodyById(merge.id);
+			if (heir) {
+				this.#selectedLast = {
+					x: heir.x,
+					y: heir.y,
+					r: heir.r,
+					revision: this.client.revision,
+				};
+			}
+			this.#updateInspector();
+		}
+	}
+
+	/** Pushes the body count and thread readout to the HUD as soon as they change. */
+	#syncHudCounts() {
+		const n = this.client.bodies.length;
+		const threads = this.client.threads;
+		if (n === this.#hudBodiesShown && threads === this.#hudThreadsShown) return;
+		this.#hudBodiesShown = n;
+		this.#hudThreadsShown = threads;
+		this.hud.setBodies(n, threads);
+	}
+
+	/**
 	 * Keeps the selection on the "same" body across merges: if the selected body
-	 * disappears, the body that absorbed it (nearest to where it was) takes over.
+	 * disappears without lineage identifying its heir (e.g. a frame from the worker
+	 * error path), the body nearest to where it was takes over.
 	 */
 	#trackSelection() {
 		if (this.selectedId === null || !this.#selectedLast) return;
@@ -1392,58 +1440,74 @@ class App {
 		}
 		this.#wantDiagnostics = true; // ask for fresh energy numbers with the next request
 		if (this.inspector.visible) this.#updateInspector();
-
-		const n = this.client.bodies.length;
-		const energy = this.#energy;
-		const diagnostics = this.client.diagnostics;
-		if (n === 0 || !diagnostics || diagnostics.bodies !== n) {
-			energy.key = "";
-			energy.drift = Number.NaN;
-		} else if (diagnostics !== this.#lastDiagnostics) {
-			this.#lastDiagnostics = diagnostics;
-			const { total, potential, kinetic } = diagnostics;
-			// Restart the measurement whenever energy may legitimately change.
-			const s = this.settings;
-			const key = [
-				this.client.revision,
-				s.integrator,
-				s.solver,
-				s.theta,
-				s.mergeChance,
-				s.bounceChance,
-				s.restitution,
-				s.drag,
-				s.timeStep,
-				s.adaptive,
-				s.maxSubsteps,
-			].join("|");
-			if (key === energy.key) {
-				// Normalised by KE + |U| rather than |E|: E can be close to zero (e.g. a nearly
-				// parabolic encounter), and |U| alone is tiny for widely separated bodies; both
-				// would blow a small error up into a huge percentage.
-				energy.drift = (total - energy.baseline) / energy.scale;
-			} else {
-				// Just (re)started: no meaningful drift yet. With constant merging this
-				// stays "–" rather than pretending energy is perfectly conserved.
-				energy.key = key;
-				energy.baseline = total;
-				energy.scale = kinetic + Math.abs(potential) || 1;
-				energy.drift = Number.NaN;
-			}
-		}
+		this.#reconcileEnergy();
 
 		this.hud.update({
-			bodies: n,
+			bodies: this.client.bodies.length,
 			fps: this.#fpsMeter.rate,
 			time: this.client.time,
 			stepsPerSecond: this.#stepMeter.rate,
 			simSpeed: this.#simTimeMeter.rate / SIM_TIME_PER_SECOND,
 			speed: this.settings.speed,
 			substeps: this.client.substeps,
-			energyDrift: energy.drift,
+			energyDrift: this.#energy.drift,
 			paused: this.paused,
 			threads: this.client.threads,
 		});
+	}
+
+	/**
+	 * Folds the latest engine diagnostics into the energy-drift readout. Runs every
+	 * frame (the reconciliation itself is O(1); the O(n²) potential is computed in
+	 * the engine only when a request asks for it), so a merge's revision change
+	 * restarts the baseline as soon as the numbers arrive instead of lagging to the
+	 * next 250 ms HUD refresh.
+	 */
+	#reconcileEnergy() {
+		const n = this.client.bodies.length;
+		const energy = this.#energy;
+		const diagnostics = this.client.diagnostics;
+		if (n === 0 || !diagnostics || diagnostics.bodies !== n) {
+			if (energy.key !== "" || Number.isFinite(energy.drift)) {
+				// Empty/no matching diagnostics: the drift is undefined again.
+				energy.key = "";
+				energy.drift = Number.NaN;
+				this.hud.setEnergy(energy.drift);
+			}
+			return;
+		}
+		if (diagnostics === this.#lastDiagnostics) return;
+		this.#lastDiagnostics = diagnostics;
+		const { total, potential, kinetic } = diagnostics;
+		// Restart the measurement whenever energy may legitimately change.
+		const s = this.settings;
+		const key = [
+			this.client.revision,
+			s.integrator,
+			s.solver,
+			s.theta,
+			s.mergeChance,
+			s.bounceChance,
+			s.restitution,
+			s.drag,
+			s.timeStep,
+			s.adaptive,
+			s.maxSubsteps,
+		].join("|");
+		if (key === energy.key) {
+			// Normalised by KE + |U| rather than |E|: E can be close to zero (e.g. a nearly
+			// parabolic encounter), and |U| alone is tiny for widely separated bodies; both
+			// would blow a small error up into a huge percentage.
+			energy.drift = (total - energy.baseline) / energy.scale;
+		} else {
+			// Just (re)started: no meaningful drift yet. With constant merging this
+			// stays "–" rather than pretending energy is perfectly conserved.
+			energy.key = key;
+			energy.baseline = total;
+			energy.scale = kinetic + Math.abs(potential) || 1;
+			energy.drift = Number.NaN;
+		}
+		this.hud.setEnergy(energy.drift);
 	}
 }
 

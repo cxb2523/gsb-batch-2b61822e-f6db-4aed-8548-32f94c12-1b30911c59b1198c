@@ -8,6 +8,7 @@ import { loadState } from "../physics/state.js";
 /** @typedef {import('../physics/body.js').BodySpec} BodySpec */
 /** @typedef {import('../physics/simulation.js').SimulationConfig} SimulationConfig */
 /** @typedef {import('../physics/simulation.js').Diagnostics} Diagnostics */
+/** @typedef {import('../physics/collisions.js').MergeLineage} MergeLineage */
 
 /**
  * How new bodies are colored. Functions can't cross a worker boundary, so the
@@ -49,6 +50,8 @@ export const FRAME_STRIDE = 7;
  * @property {number} mergeCount
  * @property {number[]} impacts Collisions during this request (flat records, see
  *   `IMPACT_STRIDE` in collisions.js).
+ * @property {MergeLineage[]} merges Merge groups during this request: the new body id
+ *   and the ids absorbed into it, for trail inheritance and selection retargeting.
  * @property {number} substeps Substeps used by the last step (adaptive stepping).
  * @property {number} stepsDone Steps actually taken for this request (may be fewer
  *   than requested when the time budget ran out).
@@ -152,14 +155,17 @@ export class Engine {
 	#advance({ steps, dt, budgetMs, diagnostics, quadTree = false }) {
 		const start = this.#now();
 		let done = 0;
+		/** @type {MergeLineage[]} */
+		const merges = [];
 		while (done < steps) {
-			this.sim.step(dt);
+			const events = this.sim.step(dt);
+			for (const event of events) merges.push(event);
 			done++;
 			if (this.#now() - start > budgetMs) break;
 		}
 		const stepMs = this.#now() - start;
 		const wantDiagnostics = diagnostics && this.sim.bodies.length <= DIAGNOSTICS_MAX_BODIES;
-		return this.frame(done, stepMs, wantDiagnostics, quadTree);
+		return this.frame(done, stepMs, wantDiagnostics, quadTree, merges);
 	}
 
 	#quadTreeCells() {
@@ -173,9 +179,10 @@ export class Engine {
 	 * @param {number} [stepMs]
 	 * @param {boolean} [withDiagnostics]
 	 * @param {boolean} [withQuadTree]
+	 * @param {MergeLineage[]} [merges] Merge lineage collected for this frame.
 	 * @returns {Frame}
 	 */
-	frame(stepsDone = 0, stepMs = 0, withDiagnostics = false, withQuadTree = false) {
+	frame(stepsDone = 0, stepMs = 0, withDiagnostics = false, withQuadTree = false, merges = []) {
 		const { bodies } = this.sim;
 		const n = bodies.length;
 		const data = new Float64Array(n * FRAME_STRIDE);
@@ -202,6 +209,7 @@ export class Engine {
 			steps: this.sim.steps,
 			mergeCount: this.sim.mergeCount,
 			impacts: this.sim.takeImpacts(),
+			merges,
 			substeps: /** @type {{ lastSubsteps?: number }} */ (this.sim).lastSubsteps ?? 1,
 			stepsDone,
 			stepMs,

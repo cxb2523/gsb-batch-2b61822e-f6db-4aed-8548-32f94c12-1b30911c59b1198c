@@ -19,12 +19,12 @@ export default [
 	{ files: ["src/**/*.js"], languageOptions: { globals: globals.browser } },
 	{ files: ["coi-sw.js"], languageOptions: { globals: globals.serviceworker } },
 	{
-		files: ["test/**/*.js", "scripts/**/*.js", "*.config.js"],
+		files: ["test/**/*.js", "scripts/**/*.js", "verify/**/*.js", "*.config.js"],
 		languageOptions: { globals: globals.node },
 	},
 	{
-		// page.evaluate() callbacks run inside the browser.
-		files: ["test/e2e/**/*.js"],
+		// page.evaluate() callbacks and in-page probes run inside the browser.
+		files: ["test/e2e/**/*.js", "verify/merge-browser.js", "verify/paused-merge.js"],
 		languageOptions: { globals: { ...globals.node, ...globals.browser } },
 	},
 ];

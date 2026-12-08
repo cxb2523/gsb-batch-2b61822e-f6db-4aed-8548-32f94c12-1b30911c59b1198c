@@ -34,6 +34,24 @@ export class Hud {
 		this.#root.classList.toggle("hud--compact", !visible);
 	}
 
+	/**
+	 * Updates only the body count and the thread readout, so a merge (or a clear)
+	 * reaches the top stats on the very next frame instead of waiting for the
+	 * 250 ms full refresh.
+	 *
+	 * @param {number} bodies
+	 * @param {number} threads
+	 */
+	setBodies(bodies, threads) {
+		this.#bodies.textContent = bodies.toLocaleString();
+		this.#threads.textContent = formatThreads(threads, bodies);
+	}
+
+	/** @param {number} drift Formats and writes the energy-drift line. */
+	setEnergy(drift) {
+		this.#energy.textContent = formatDrift(drift);
+	}
+
 	/** @param {HudStats} s */
 	update(s) {
 		this.#bodies.textContent = s.bodies.toLocaleString();

@@ -5,6 +5,16 @@ import { mixColors } from "./color.js";
 /** @typedef {import('./state.js').State} State */
 /** @typedef {import('./body.js').Body} Body */
 
+/**
+ * One merge result: the id of the body the group became and the ids of every
+ * body absorbed into it. Lineage lets the presentation layer transfer trail
+ * anchors and retarget a selection/follow without guessing by proximity.
+ *
+ * @typedef {object} MergeLineage
+ * @property {number} id Id of the merged body (allocated by `nextId`).
+ * @property {number[]} parents Ids of the absorbed bodies, in group order.
+ */
+
 /** At most this many of the largest bodies are handled outside the grid. */
 const MAX_LARGE_BODIES = 64;
 
@@ -469,11 +479,12 @@ export function resolveBounces(state, pairs, restitution) {
  * @param {ReadonlyArray<Body>} bodies
  * @param {ReadonlyArray<number>} pairs Index pairs into `bodies`.
  * @param {() => number} nextId Allocates ids for merged bodies.
- * @returns {{ bodies: Body[], merged: number }} New body list (survivors keep their
- *   order, merged bodies are appended) and how many bodies were absorbed.
+ * @returns {{ bodies: Body[], merged: number, merges: MergeLineage[] }} New body list
+ *   (survivors keep their order, merged bodies are appended), how many bodies were
+ *   absorbed, and one {@link MergeLineage} per created body.
  */
 export function mergeOverlapping(bodies, pairs, nextId) {
-	if (pairs.length === 0) return { bodies: bodies.slice(), merged: 0 };
+	if (pairs.length === 0) return { bodies: bodies.slice(), merged: 0, merges: [] };
 
 	const parent = new Int32Array(bodies.length);
 	for (let i = 0; i < parent.length; i++) parent[i] = i;
@@ -504,16 +515,20 @@ export function mergeOverlapping(bodies, pairs, nextId) {
 	let merged = 0;
 	/** @type {Body[]} */
 	const created = [];
+	/** @type {MergeLineage[]} */
+	const merges = [];
 	for (let i = 0; i < bodies.length; i++) {
 		const group = /** @type {Body[]} */ (groups.get(find(i)));
 		if (group.length === 1) {
 			result.push(bodies[i]);
 		} else if (find(i) === i) {
-			created.push(combine(group, nextId()));
+			const combined = combine(group, nextId());
+			created.push(combined);
+			merges.push({ id: combined.id, parents: group.map((b) => b.id) });
 			merged += group.length - 1;
 		}
 	}
-	return { bodies: result.concat(created), merged };
+	return { bodies: result.concat(created), merged, merges };
 }
 
 /**

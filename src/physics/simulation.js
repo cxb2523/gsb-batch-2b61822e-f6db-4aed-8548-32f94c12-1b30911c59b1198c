@@ -16,6 +16,7 @@ import { createState, loadState, storeState } from "./state.js";
 
 /** @typedef {import('./body.js').Body} Body */
 /** @typedef {import('./body.js').BodySpec} BodySpec */
+/** @typedef {import('./collisions.js').MergeLineage} MergeLineage */
 
 /** @typedef {'auto' | 'direct' | 'barnes-hut'} GravitySolver */
 
@@ -125,6 +126,8 @@ function validateConfig(config) {
 
 /** @type {number[]} */
 const NO_PAIRS = [];
+/** @type {MergeLineage[]} */
+const NO_MERGES = [];
 /** Outcomes of an encounter between two touching bodies. */
 const MERGE = 0;
 const BOUNCE = 1;
@@ -268,6 +271,8 @@ export class Simulation {
 	 * evaluations of the previous step. Drag and collisions are handled per substep.
 	 *
 	 * @param {number} dt
+	 * @returns {MergeLineage[]} Lineage of every merge performed by this step (empty
+	 *   when none); the caller forwards it to the presentation layer in the frame.
 	 */
 	step(dt) {
 		if (!(dt > 0 && Number.isFinite(dt)))
@@ -277,17 +282,19 @@ export class Simulation {
 		this.lastSubsteps = 1;
 		// A single corrupted body would spread NaN to every other body through gravity.
 		this.#removeNonFinite();
-		if (this.bodies.length === 0) return;
+		if (this.bodies.length === 0) return NO_MERGES;
 
-		if (!this.#config.adaptive) {
-			this.#substep(dt, false);
-			return;
-		}
+		if (!this.#config.adaptive) return this.#substep(dt, false);
 		const substeps = (this.lastSubsteps = this.#substepsFor(dt));
 		this.#stiffness = 0;
 		const h = dt / substeps;
-		for (let k = 0; k < substeps && this.bodies.length > 0; k++) this.#substep(h, true);
+		/** @type {MergeLineage[]} */
+		const merges = [];
+		for (let k = 0; k < substeps && this.bodies.length > 0; k++) {
+			for (const event of this.#substep(h, true)) merges.push(event);
+		}
 		this.#lastStiffness = this.#stiffness;
+		return merges;
 	}
 
 	/**
@@ -315,6 +322,7 @@ export class Simulation {
 	 *
 	 * @param {number} h
 	 * @param {boolean} measure Track the stiffness of each force evaluation.
+	 * @returns {MergeLineage[]} Lineage of the merges in this substep.
 	 */
 	#substep(h, measure) {
 		const config = this.#config;
@@ -331,11 +339,11 @@ export class Simulation {
 		);
 		applyDrag(state, config.drag, h / 2);
 
-		let merges = NO_PAIRS;
+		let mergePairs = NO_PAIRS;
 		if (config.mergeChance + config.bounceChance === 0) this.#contacts.clear();
 		else {
 			const contacts = this.#sortContacts(this.#grid.find(state));
-			merges = contacts.merges;
+			mergePairs = contacts.merges;
 			if (contacts.bounces.length > 0) {
 				// Resting contacts touch every step; only real hits are worth reporting.
 				const { bounces } = contacts;
@@ -345,15 +353,19 @@ export class Simulation {
 		}
 		storeState(state, this.bodies);
 
-		if (merges.length > 0) {
-			recordImpacts(state, merges, IMPACT_MERGE, this.#impacts, -Infinity);
-			const result = mergeOverlapping(this.bodies, merges, () => this.#nextId++);
+		/** @type {MergeLineage[]} */
+		let merges = NO_MERGES;
+		if (mergePairs.length > 0) {
+			recordImpacts(state, mergePairs, IMPACT_MERGE, this.#impacts, -Infinity);
+			const result = mergeOverlapping(this.bodies, mergePairs, () => this.#nextId++);
 			this.bodies = result.bodies;
 			this.mergeCount += result.merged;
 			this.revision++;
+			merges = result.merges;
 		}
 
 		this.#removeNonFinite();
+		return merges;
 	}
 
 	/**

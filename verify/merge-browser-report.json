@@ -1,0 +1,232 @@
+{
+  "at": "2026-12-08T17:56:40.980Z",
+  "checks": [
+    {
+      "name": "runs physics in the real worker",
+      "ok": true,
+      "detail": "worker"
+    },
+    {
+      "name": "selection retargets to the merged id",
+      "ok": true,
+      "detail": {
+        "selected": 316,
+        "merged": 316
+      }
+    },
+    {
+      "name": "inspector title shows the merged body",
+      "ok": true,
+      "detail": "Body #316"
+    },
+    {
+      "name": "inspector shows the combined mass 16,000",
+      "ok": true,
+      "detail": "Mass16,000Radius2.9Speed75.0"
+    },
+    {
+      "name": "inspector stays visible with Follow state",
+      "ok": true,
+      "detail": "Following"
+    },
+    {
+      "name": "HUD body count is immediately 1",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "name": "camera tracks the heir within one frame",
+      "ok": true,
+      "detail": {
+        "dx": 0.25,
+        "dy": 0
+      }
+    },
+    {
+      "name": "exactly one MERGE impact record delivered (no dup/miss)",
+      "ok": true,
+      "detail": [
+        {
+          "kind": 0,
+          "mass": 16000,
+          "x": 6.25,
+          "y": 0
+        }
+      ]
+    },
+    {
+      "name": "exactly one merge flash identity rendered",
+      "ok": true,
+      "detail": [
+        {
+          "bounce": false,
+          "size": 2.929500684169373
+        }
+      ]
+    },
+    {
+      "name": "no browser errors in phase 1",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "trail exists on the pre-merge approach path",
+      "ok": true,
+      "detail": "0.89"
+    },
+    {
+      "name": "trail covers the merge junction",
+      "ok": true,
+      "detail": "1.00"
+    },
+    {
+      "name": "heir leaves a trail along the continued post-merge path",
+      "ok": true,
+      "detail": "1.00"
+    },
+    {
+      "name": "the whole corridor reads as one continuous track",
+      "ok": true,
+      "detail": "0.96"
+    },
+    {
+      "name": "pause flag is set",
+      "ok": true,
+      "detail": true
+    },
+    {
+      "name": "simulated time freezes while paused",
+      "ok": true,
+      "detail": {
+        "before": 1.1833333333333336,
+        "after": 1.1833333333333336
+      }
+    },
+    {
+      "name": "trail canvas is frozen (no meaningful pixel change)",
+      "ok": true,
+      "detail": 0
+    },
+    {
+      "name": "resume advances simulated time",
+      "ok": true,
+      "detail": {
+        "timeBefore": 1.1833333333333336,
+        "timeAfter": 1.5533333333333421,
+        "bodies": 1,
+        "paused": false
+      }
+    },
+    {
+      "name": "the merged body remains the single consistent body",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "name": "no browser errors in phase 2",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "WebGL renderer still alive after a long run",
+      "ok": true,
+      "detail": "webgl"
+    },
+    {
+      "name": "the disk produced many merges",
+      "ok": true,
+      "detail": 263
+    },
+    {
+      "name": "live body count stays bounded by the initial population",
+      "ok": true,
+      "detail": 38
+    },
+    {
+      "name": "frames stay responsive (p95 < 120 ms)",
+      "ok": true,
+      "detail": 18.074999999999818
+    },
+    {
+      "name": "HUD body count matches the mirror after the long run",
+      "ok": true,
+      "detail": {
+        "hud": "38",
+        "bodies": 38
+      }
+    },
+    {
+      "name": "no browser errors in the long run",
+      "ok": true,
+      "detail": []
+    }
+  ],
+  "phases": {
+    "phase1": {
+      "selectedId": 316,
+      "mergedId": 316,
+      "mergedMass": 16000,
+      "mergedVx": 74.99999999999999,
+      "cameraX": 14.25,
+      "cameraY": 0,
+      "title": "Body #316",
+      "fields": "Mass16,000Radius2.9Speed75.0",
+      "bodiesHud": "1",
+      "followLabel": "Following",
+      "inspectorVisible": true,
+      "impactKinds": [
+        {
+          "kind": 0,
+          "mass": 16000,
+          "x": 6.25,
+          "y": 0
+        }
+      ],
+      "flashes": [
+        {
+          "bounce": false,
+          "size": 2.929500684169373
+        }
+      ],
+      "mode": "worker"
+    },
+    "phase2Corridor": {
+      "dpr": 1,
+      "canvas": [
+        1280,
+        800
+      ],
+      "heir": {
+        "x": 58,
+        "y": 0,
+        "id": 325
+      },
+      "approach": 0.8932038834951457,
+      "junction": 1,
+      "post": 1,
+      "overall": 0.959409594095941
+    },
+    "phase2Freeze": {
+      "diffRatio": 0,
+      "timeBefore": 1.1833333333333336,
+      "timeAfter": 1.1833333333333336,
+      "hudTime": "1.2",
+      "paused": true
+    },
+    "phase2Resume": {
+      "timeBefore": 1.1833333333333336,
+      "timeAfter": 1.5533333333333421,
+      "bodies": 1,
+      "paused": false
+    },
+    "phase3LongRun": {
+      "bodies": 38,
+      "mergeCount": 263,
+      "revision": 858,
+      "frameP95Ms": 18.074999999999818,
+      "frameMaxMs": 18.920000000000073,
+      "rendererKind": "webgl",
+      "hudBodies": "38"
+    }
+  }
+}

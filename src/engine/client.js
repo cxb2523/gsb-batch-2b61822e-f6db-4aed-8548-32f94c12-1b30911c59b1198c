@@ -5,8 +5,16 @@ import { Engine, FRAME_STRIDE } from "./engine.js";
 /** @typedef {import('../physics/body.js').Body} Body */
 /** @typedef {import('../physics/simulation.js').SimulationConfig} SimulationConfig */
 /** @typedef {import('../physics/simulation.js').Diagnostics} Diagnostics */
+/** @typedef {import('../physics/collisions.js').MergeLineage} MergeLineage */
 /** @typedef {import('./engine.js').Command} Command */
 /** @typedef {import('./engine.js').Frame} Frame */
+
+/**
+ * Merge lineage events queued between animation frames. The app drains them once
+ * per frame; the cap only protects a headless/firehose consumer that never drains,
+ * so the queue can never grow with the total number of historical merges.
+ */
+const MAX_QUEUED_MERGES = 512;
 
 /**
  * @typedef {object} ClientOptions
@@ -67,6 +75,8 @@ export class SimulationClient {
 	#stepsApplied = 0;
 	/** @type {number[]} */
 	#impacts = [];
+	/** Merge lineage from frames not yet consumed by the UI. @type {MergeLineage[]} */
+	#merges = [];
 	/** Commands sent before the worker proved it works, replayed if it fails. */
 	/** @type {Command[] | null} */
 	#pendingLog = [];
@@ -261,6 +271,17 @@ export class SimulationClient {
 		return impacts;
 	}
 
+	/**
+	 * Merge lineage since the last call (new body id plus absorbed parent ids), for
+	 * trail inheritance, selection/follow retargeting and trail retirement.
+	 * @returns {MergeLineage[]}
+	 */
+	takeMerges() {
+		const merges = this.#merges;
+		this.#merges = [];
+		return merges;
+	}
+
 	/** Steps applied since the last call (drives trail fading). */
 	takeStepsApplied() {
 		const steps = this.#stepsApplied;
@@ -271,9 +292,10 @@ export class SimulationClient {
 	/** @param {Frame} frame */
 	#apply(frame) {
 		const { n, data } = frame;
+		const previousBodies = this.bodies;
 		if (frame.colors || n !== this.bodies.length) {
 			/** @type {Map<number, Body>} */
-			const known = new Map(this.bodies.map((b) => [b.id, b]));
+			const known = new Map(previousBodies.map((b) => [b.id, b]));
 			/** @type {Body[]} */
 			const bodies = new Array(n);
 			for (let i = 0, o = 0; i < n; i++, o += FRAME_STRIDE) {
@@ -305,6 +327,7 @@ export class SimulationClient {
 				b.vy = data[o + 6];
 			}
 		}
+		this.#applyMergeLineage(frame.merges ?? [], previousBodies);
 		this.revision = frame.revision;
 		this.time = frame.time;
 		this.steps = frame.steps;
@@ -324,6 +347,50 @@ export class SimulationClient {
 		this.quadTree = frame.quadTree ?? null;
 		this.#framesReceived++;
 		this.#inFlight = false;
+	}
+
+	/**
+	 * Hands merge lineage to the mirror: the new body's trail anchor is set to the
+	 * mass-weighted centre of its parents' last drawn anchors (the centre-of-mass
+	 * path the group was already tracing), so its first streak continues the old
+	 * path instead of starting as a dot at the merge point. The events are queued for
+	 * the UI to retarget selection/follow and retire the parents' trail marks.
+	 *
+	 * @param {MergeLineage[]} merges
+	 * @param {Body[]} previousBodies The mirror before this frame replaced it.
+	 */
+	#applyMergeLineage(merges, previousBodies) {
+		if (merges.length === 0) return;
+		/** @type {Map<number, Body>} */
+		const previousById = new Map(previousBodies.map((b) => [b.id, b]));
+		/** @type {Map<number, Body>} */
+		const currentById = new Map(this.bodies.map((b) => [b.id, b]));
+		for (const event of merges) {
+			const heir = currentById.get(event.id);
+			if (heir) {
+				let mass = 0;
+				let ax = 0;
+				let ay = 0;
+				for (const parentId of event.parents) {
+					const parent = previousById.get(parentId);
+					if (!parent) continue;
+					const px = parent.lx ?? parent.x;
+					const py = parent.ly ?? parent.y;
+					mass += parent.m;
+					ax += parent.m * px;
+					ay += parent.m * py;
+				}
+				if (mass > 0) {
+					heir.lx = ax / mass;
+					heir.ly = ay / mass;
+				}
+			}
+			this.#merges.push(event);
+		}
+		// Bound the queue even if no frame drains it (a headless firehose).
+		if (this.#merges.length > MAX_QUEUED_MERGES) {
+			this.#merges.splice(0, this.#merges.length - MAX_QUEUED_MERGES);
+		}
 	}
 
 	dispose() {

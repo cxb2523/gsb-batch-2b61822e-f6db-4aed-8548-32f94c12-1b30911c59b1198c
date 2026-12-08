@@ -13,6 +13,12 @@ export const GLOW_MASS = 1e6;
 const TRAIL_ALPHA = 0.5;
 /** Movement longer than this (CSS px) between two frames is a jump, not motion. */
 const MAX_STREAK = 150;
+/**
+ * Max parsed-color entries cached. Merging mixes colors and a long random-color run
+ * can mint a fresh hex per merge; this is only a parse memo, so the oldest entry is
+ * evicted past the cap instead of the map growing with history.
+ */
+const MAX_COLOR_CACHE = 4096;
 
 /**
  * Half-width (CSS px) of the trail left by a body of radius `r` (CSS px): a thin tail,
@@ -540,6 +546,10 @@ export class WebGLRenderer {
 			const parsed = parseHexColor(color) ?? { r: 255, g: 255, b: 255 };
 			rgb = [parsed.r / 255, parsed.g / 255, parsed.b / 255];
 			this.#colors.set(color, rgb);
+			if (this.#colors.size > MAX_COLOR_CACHE) {
+				const oldest = /** @type {string | undefined} */ (this.#colors.keys().next().value);
+				if (oldest !== undefined) this.#colors.delete(oldest);
+			}
 		}
 		return rgb;
 	}

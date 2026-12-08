@@ -18,6 +18,10 @@ let server;
 let browser;
 
 async function launchBrowser() {
+	// An explicit executable lets the suite run against a preinstalled Playwright
+	// Chromium when the pinned revision or a channel browser is unavailable.
+	const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXE;
+	if (executablePath) return chromium.launch({ executablePath });
 	try {
 		return await chromium.launch();
 	} catch {
