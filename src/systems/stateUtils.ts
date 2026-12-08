@@ -2,7 +2,7 @@ import { achievements } from '../data/achievements';
 import { equipmentSlots, items, startingBank } from '../data/items';
 import { createInitialMapState } from '../data/map';
 import { skills, skillsById } from '../data/skills';
-import type { EquipmentSlot, GameState, ItemId, ItemQuantity, LogEntry, RewardRoll, SkillId } from '../types/game';
+import type { EquipmentSlot, GameState, ItemId, ItemQuantity, LogEntry, MapTile, MapTileKey, RewardRoll, SkillId } from '../types/game';
 import { getUsedBankSlots, levelForXp, rollQuantity, xpForLevel } from './formulas';
 
 export const SAVE_VERSION = 3;
@@ -153,6 +153,17 @@ export function addItem(state: GameState, itemId: ItemId, quantity: number): boo
 
   state.bank[itemId] = current + quantity;
   return true;
+}
+
+/**
+ * Marks a map tile as cleared and keeps derived counters consistent.
+ * Safe to call more than once for the same tile.
+ */
+export function completeMapTile(state: GameState, tileKey: MapTileKey, tile?: MapTile): void {
+  if (state.map.completed[tileKey]) return;
+  state.map.completed[tileKey] = true;
+  const resolvedTile = tile ?? state.map.knownTiles[tileKey];
+  if (resolvedTile?.secret) state.map.secretsFound += 1;
 }
 
 export function grantReward(state: GameState, reward: RewardRoll): { label: string; quantity: number } | null {

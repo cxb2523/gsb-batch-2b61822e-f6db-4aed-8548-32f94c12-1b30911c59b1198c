@@ -32,14 +32,23 @@ Game rules live in `src/systems`:
 - `formulas.ts` contains reusable math for levels, XP, player stats, bank slots, damage, and formatting.
 - `stateUtils.ts` creates initial state and provides shared state mutations such as adding XP, granting rewards, adding items, consuming items, and activity logs.
 - `saveSystem.ts` loads, hydrates, saves, exports, imports, and clears local saves.
-- `offlineProgression.ts` applies capped progress after returning to the game.
+- `offlineProgression.ts` applies capped progress after returning to the game and reconciles combat/map state before settling.
+- `stateRecovery.ts` repairs combat/map/save disagreements on load: resumable fights continue, unresumable ones close safely.
 - `achievementSystem.ts` synchronizes achievement state.
 
 ## State and Persistence
 
 The game state is defined by `GameState` in `src/types/game.ts`. Saves are stored in browser `localStorage`, then hydrated against the latest initial state so new fields can receive defaults.
 
-Offline progression currently applies to active skilling actions and is capped at 24 hours. Combat does not currently advance while offline.
+Offline progression currently applies to active skilling actions and pending map travel, and is capped at 24 hours. Combat does not advance while offline; instead, `stateRecovery.ts` reconciles it:
+
+- A map encounter or dungeon fight whose data is intact resumes from the persisted progress on reload.
+- A map encounter that cannot be resumed (missing tile or monster data) is closed safely and the room stays open for another attempt; no rewards are fabricated and no tile is marked complete.
+- A map encounter that was already won but not settled is settled once (normal monster rewards), and the tile is completed.
+- Run status, current tile, completed tiles and combat mode are kept consistent: a finished run cannot hold a live map encounter, and a cleared boss tile implies victory.
+- Settlement is persisted immediately with an updated `lastSavedAt`, so repeated page refreshes do not award the same offline gains again.
+
+Known limitation: if the page closes while the player is still actively skilling, a kind of offline income continues on each reload because the action remains active and time keeps accumulating. That is the intended idle-game behaviour, not duplicate awarding of a single batch; the settlement window still respects the 24h cap.
 
 ## Rendering and UI
 

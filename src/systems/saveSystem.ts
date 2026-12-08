@@ -1,6 +1,7 @@
 import type { GameState } from '../types/game';
 import { normalizeMapState } from '../data/map';
 import { applyOfflineProgression } from './offlineProgression';
+import { reconcileCombatAndMap } from './stateRecovery';
 import { createInitialState, SAVE_VERSION } from './stateUtils';
 
 const STORAGE_KEY = 'idle-hero-save-v1';
@@ -32,21 +33,48 @@ function hydrateSave(candidate: Partial<GameState> | null, now = Date.now()): Ga
     merged.activeView = 'map';
   }
 
-  if (merged.combat.mode !== 'idle' && !merged.combat.mapTileKey) {
-    merged.combat = { ...base.combat };
-  }
-
+  // Combat and map consistency is validated by `reconcileCombatAndMap` rather
+  // than dropped here: a dungeon or training fight saved at close is a real,
+  // resumable fight and must not silently disappear on reload.
   return merged;
 }
 
+/**
+ * Writes a snapshot without changing the in-memory state. Offline summaries are
+ * transient (modal-only) so they are never persisted.
+ */
+function persist(state: GameState): void {
+  if (typeof localStorage === 'undefined') return;
+  const snapshot: GameState = {
+    ...state,
+    lastSavedAt: Date.now(),
+    offlineSummary: null,
+  };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+}
+
 export function loadGame(): GameState {
-  if (typeof localStorage === 'undefined') return createInitialState();
+  if (typeof localStorage === 'undefined') {
+    const fallback = createInitialState();
+    reconcileCombatAndMap(fallback);
+    return fallback;
+  }
 
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createInitialState();
+    if (!raw) {
+      const fresh = createInitialState();
+      reconcileCombatAndMap(fresh);
+      return fresh;
+    }
     const parsed = JSON.parse(raw) as Partial<GameState>;
-    return applyOfflineProgression(hydrateSave(parsed));
+    const loaded = applyOfflineProgression(hydrateSave(parsed));
+
+    // Persist the fully reconciled + settled state immediately. This makes
+    // repeated refreshes idempotent: offline gains are written once with an
+    // updated `lastSavedAt`, so a second load cannot award them again.
+    persist(loaded);
+    return loaded;
   } catch (error) {
     console.warn('Failed to load save', error);
     return createInitialState();
@@ -54,14 +82,7 @@ export function loadGame(): GameState {
 }
 
 export function saveGame(state: GameState): void {
-  if (typeof localStorage === 'undefined') return;
-
-  const snapshot: GameState = {
-    ...state,
-    lastSavedAt: Date.now(),
-    offlineSummary: null,
-  };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  persist(state);
 }
 
 export function exportSave(state: GameState): string {
@@ -71,7 +92,9 @@ export function exportSave(state: GameState): string {
 export function importSave(raw: string): GameState | null {
   try {
     const parsed = JSON.parse(raw) as Partial<GameState>;
-    return hydrateSave(parsed);
+    const imported = hydrateSave(parsed);
+    reconcileCombatAndMap(imported);
+    return imported;
   } catch (error) {
     console.warn('Failed to import save', error);
     return null;

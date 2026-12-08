@@ -21,6 +21,7 @@ export function OfflineModal() {
         <p className="muted-copy">
           Away for {minutes}m {seconds}s{summary.capped ? ' (24h cap applied)' : ''}.
         </p>
+        {summary.note ? <p className="offline-note">{summary.note}</p> : null}
         {summary.actionName ? (
           <div className="offline-grid">
             <span>Action</span>
@@ -41,7 +42,7 @@ export function OfflineModal() {
             ))}
           </div>
         ) : (
-          <p>No active action was running.</p>
+          <p>{summary.note ? 'No idle action was running.' : 'No active action was running.'}</p>
         )}
         <button className="primary-button" onClick={() => dispatch({ type: 'dismissOffline' })}>OK</button>
       </section>

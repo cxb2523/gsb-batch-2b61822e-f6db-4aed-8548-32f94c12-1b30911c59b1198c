@@ -285,6 +285,11 @@ export interface OfflineSummary {
   completions: number;
   rewards: OfflineRewardLine[];
   xp: Partial<Record<SkillId, number>>;
+  /**
+   * Optional explanation of what happened to combat or map state while the
+   * player was away. Shown under the normal settlement report.
+   */
+  note?: string | null;
 }
 
 export interface LogEntry {

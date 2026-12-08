@@ -2,7 +2,7 @@ import { dungeonsById, monstersById } from '../data/monsters';
 import { items } from '../data/items';
 import type { GameState, MapTileKey, MonsterId } from '../types/game';
 import { clamp, getMaxPlayerHp, getPlayerCombatStats, getSkillLevel } from './formulas';
-import { addItem, addLog, addSkillXp, grantRewards, removeItem } from './stateUtils';
+import { addItem, addLog, addSkillXp, completeMapTile, grantRewards, removeItem } from './stateUtils';
 
 function rollDamage(maxHit: number): number {
   return Math.max(1, Math.floor(1 + Math.random() * maxHit));
@@ -31,7 +31,7 @@ function autoEatIfNeeded(state: GameState): void {
   addLog(state, 'info', `Auto-ate ${food.name} for ${food.healAmount} HP.`);
 }
 
-function setActiveMonster(state: GameState, monsterId: MonsterId): void {
+export function setActiveMonster(state: GameState, monsterId: MonsterId): void {
   const monster = monstersById[monsterId];
   if (!monster) return;
 
@@ -43,7 +43,19 @@ function setActiveMonster(state: GameState, monsterId: MonsterId): void {
   state.combat.lastHit = null;
 }
 
-function finishMonster(state: GameState): void {
+function clearCombatToIdle(state: GameState): void {
+  state.combat.mode = 'idle';
+  state.combat.activeMonsterId = null;
+  state.combat.dungeonId = null;
+  state.combat.dungeonStep = 0;
+  state.combat.monsterHp = 0;
+  state.combat.playerProgressMs = 0;
+  state.combat.monsterProgressMs = 0;
+  state.combat.mapTileKey = null;
+  state.combat.lastHit = null;
+}
+
+export function finishMonster(state: GameState): void {
   const monsterId = state.combat.activeMonsterId;
   const monster = monsterId ? monstersById[monsterId] : undefined;
   if (!monster) return;
@@ -56,24 +68,24 @@ function finishMonster(state: GameState): void {
   if (state.combat.mapTileKey) {
     const tileKey = state.combat.mapTileKey;
     const tile = state.map.knownTiles[tileKey];
-    state.map.completed[tileKey] = true;
+    const wasCompleted = Boolean(state.map.completed[tileKey]);
+    completeMapTile(state, tileKey, tile);
     state.map.activePuzzleId = null;
     state.map.activeTileKey = tileKey;
     state.map.selectedTileKey = tileKey;
-    if (tile?.secret) state.map.secretsFound += 1;
-    if (tile?.type === 'boss') state.map.bossesDefeated += 1;
-    if (tileKey === state.map.bossTileKey || tile?.type === 'boss') {
+    state.map.position = tile?.coord ?? state.map.position;
+    if (!wasCompleted && (tile?.type === 'boss' || tileKey === state.map.bossTileKey)) {
+      state.map.bossesDefeated += 1;
+    }
+    if (tile?.type === 'boss' || tileKey === state.map.bossTileKey) {
       state.map.runStatus = 'victory';
       state.map.runCompletedAt = Date.now();
+      state.map.destination = null;
+      state.map.travelProgressMs = 0;
     }
-    state.combat.mode = 'idle';
-    state.combat.activeMonsterId = null;
-    state.combat.dungeonId = null;
-    state.combat.dungeonStep = 0;
-    state.combat.monsterHp = 0;
-    state.combat.playerProgressMs = 0;
-    state.combat.monsterProgressMs = 0;
-    state.combat.mapTileKey = null;
+    // Completing the victory state above is atomic with closing combat: the
+    // order guarantees the map never reports a live run without a fight.
+    clearCombatToIdle(state);
     addLog(state, 'success', `${tile?.name ?? 'Map encounter'} secured.`);
     if (tileKey === state.map.bossTileKey || tile?.type === 'boss') {
       addLog(state, 'success', `Run ${state.map.runId} cleared. A new route can now be drawn.`);
@@ -91,12 +103,7 @@ function finishMonster(state: GameState): void {
         state.combat.dungeonClears += 1;
         addLog(state, 'success', `${dungeon.name} cleared.`);
       }
-      state.combat.mode = 'idle';
-      state.combat.activeMonsterId = null;
-      state.combat.dungeonId = null;
-      state.combat.dungeonStep = 0;
-      state.combat.monsterHp = 0;
-      state.combat.mapTileKey = null;
+      clearCombatToIdle(state);
       return;
     }
 
@@ -105,6 +112,7 @@ function finishMonster(state: GameState): void {
     return;
   }
 
+  // A training fight loops: reset to a fresh copy of the same monster.
   setActiveMonster(state, monster.id);
 }
 
@@ -112,7 +120,14 @@ export function processCombatTick(state: GameState, deltaMs: number): void {
   if (state.combat.mode === 'idle' || !state.combat.activeMonsterId) return;
 
   const monster = monstersById[state.combat.activeMonsterId];
-  if (!monster) return;
+  if (!monster) {
+    // A missing monster must not leave a half-live fight. Close it cleanly
+    // (including any map encounter marker) so UI and map cannot disagree.
+    const mapName = state.combat.mapTileKey ? state.map.knownTiles[state.combat.mapTileKey]?.name : null;
+    stopCombat(state);
+    addLog(state, 'warning', `${mapName ? `The encounter at ${mapName}` : 'A fight'} references missing monster data; it was closed safely.`);
+    return;
+  }
 
   const playerStats = getPlayerCombatStats(state);
   const maxHp = getMaxPlayerHp(state);
