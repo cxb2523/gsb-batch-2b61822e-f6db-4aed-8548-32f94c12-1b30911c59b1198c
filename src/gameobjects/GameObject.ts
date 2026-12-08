@@ -24,6 +24,12 @@ export class GameObject {
    */
   public enabled: boolean;
   /**
+   * True when this game object has been destroyed and is no longer
+   * part of the game. Destroyed objects are never updated nor drawn.
+   * @property
+   */
+  public destroyed: boolean;
+  /**
    * The name of this game object.
    * @property
    */
@@ -51,6 +57,7 @@ export class GameObject {
   public constructor() {
     this.id = crypto.getRandomValues(new Uint32Array(4)).join('-');
     this.enabled = true;
+    this.destroyed = false;
     this.name = undefined;
     this.tag = undefined;
     this.sortingOrder = 0;

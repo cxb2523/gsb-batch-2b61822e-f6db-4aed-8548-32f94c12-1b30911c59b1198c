@@ -113,13 +113,22 @@ export class Game {
   private _isPlaying = false;
   private _unscaledTime = 0;
   private _deltaTime = 0;
+  private _resetDeltaTime = true;
+  private _animationFrameHandle: number | null = null;
   timeScale = 1;
   isNeedToUpdate = true;
 
   private _gameLoopUpdate(time: number) {
     // Calculation deltaTime
-    this._deltaTime = time - this._unscaledTime;
-    this._unscaledTime = time;
+    if (this._resetDeltaTime) {
+      // First frame after (re)starting the loop: no time jump.
+      this._unscaledTime = time;
+      this._deltaTime = 0;
+      this._resetDeltaTime = false;
+    } else {
+      this._deltaTime = time - this._unscaledTime;
+      this._unscaledTime = time;
+    }
     // Update
     const tickEvent: TickEvent = {
       unscaledDeltaTime: this._deltaTime / 1000,
@@ -153,8 +162,12 @@ export class Game {
     if (this.input.keysUp.size > 0) this.emit('keyUp', keyEvent);
 
     // Update
-    for (const gameObject of this.gameObjects) {
-      if (!gameObject.enabled) continue;
+    // Iterate over a snapshot taken at the start of this frame, so objects
+    // added during this frame are not updated until the next frame and
+    // objects destroyed during this frame are never updated again.
+    const frameObjects = this.gameObjects.slice();
+    for (const gameObject of frameObjects) {
+      if (gameObject.destroyed || !gameObject.enabled) continue;
       try {
         gameObject.Update(tickEvent);
       } catch (e) {
@@ -166,8 +179,8 @@ export class Game {
       }
     }
     // Fixed Update
-    for (const gameObject of this.gameObjects) {
-      if (!gameObject.enabled) continue;
+    for (const gameObject of frameObjects) {
+      if (gameObject.destroyed || !gameObject.enabled) continue;
       try {
         gameObject.FixedUpdate(tickEvent);
       } catch (e) {
@@ -191,8 +204,11 @@ export class Game {
         game: this,
       };
       this.emit('draw', drawEvent);
-      for (const gameObject of this.gameObjects) {
-        if (!gameObject.enabled) continue;
+      // Iterate over a snapshot: objects destroyed while drawing (e.g. from
+      // a 'draw' listener) must not be drawn afterwards.
+      const frameObjects = this.gameObjects.slice();
+      for (const gameObject of frameObjects) {
+        if (gameObject.destroyed || !gameObject.enabled) continue;
         if (!(gameObject instanceof DrawableGameObject)) continue;
         try {
           gameObject.OnDraw(drawEvent);
@@ -213,15 +229,26 @@ export class Game {
   }
 
   private readonly _gameLoop = (time: number) => {
+    this._animationFrameHandle = null;
+    if (!this._isPlaying) return;
     this._gameLoopUpdate(time);
     if (!document.hasFocus() && !this.gameSettings.refreshWhenUnfocused) {
-      if (this._isPlaying) window.requestAnimationFrame(this._gameLoop);
+      this._queueNextFrame();
       return;
     }
     this._gameLoopDraw();
     // Continue loop
-    if (this._isPlaying) window.requestAnimationFrame(this._gameLoop);
+    this._queueNextFrame();
   };
+
+  private _queueNextFrame() {
+    // The handle may already be set when the loop was restarted
+    // from inside this very frame: never queue twice.
+    if (this._isPlaying && this._animationFrameHandle === null)
+      this._animationFrameHandle = window.requestAnimationFrame(
+        this._gameLoop
+      );
+  }
 
   /**
    * Tells the game it needs to be redrawn.
@@ -239,19 +266,21 @@ export class Game {
       console.warn('Cannot start new game loop when the game loop exists.');
       return;
     }
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(this._gameLoop.bind(this));
-      this._isPlaying = true;
-    });
+    this._isPlaying = true;
+    // Avoid a deltaTime spike from time elapsed while the loop was stopped.
+    this._resetDeltaTime = true;
+    this._animationFrameHandle = window.requestAnimationFrame(this._gameLoop);
   }
   /**
    * WARNING! Stops the game loop
    */
   StopGameLoop() {
-    console.warn(
-      'Stopped the game loop! Restarting the game loop will cause a time skip.'
-    );
+    if (!this._isPlaying) return;
     this._isPlaying = false;
+    if (this._animationFrameHandle !== null) {
+      window.cancelAnimationFrame(this._animationFrameHandle);
+      this._animationFrameHandle = null;
+    }
   }
 
   /**
@@ -277,24 +306,38 @@ export class Game {
    */
   LoadGameAndStart(): Promise<GameStartEvent> {
     return new Promise((resolve, reject) => {
-      if (this._isPlaying)
+      if (this._isPlaying) {
         reject(
           new Error(
             'Cannot load and start game because the game loop currently exists!'
           )
         );
+        return;
+      }
+      let settled = false;
       const whenLoaded = () => {
+        if (settled) return;
+        settled = true;
+        this._signals.off('loadAllResources', whenLoaded);
+        this._signals.off('loadResourcesFailed', whenFailed);
         this.Start();
         resolve({ game: this });
       };
-      this.on('loadAllResources', whenLoaded);
-      try {
-        setTimeout(() => {
-          this.LoadAllResources();
-        }, 1);
-      } catch (error) {
-        reject(error);
-      }
+      const whenFailed = () => {
+        if (settled) return;
+        settled = true;
+        this._signals.off('loadAllResources', whenLoaded);
+        this._signals.off('loadResourcesFailed', whenFailed);
+        reject(new Error('Cannot load game resources.'));
+      };
+      this._signals.once('loadAllResources', whenLoaded);
+      this._signals.once('loadResourcesFailed', whenFailed);
+      setTimeout(() => {
+        this.LoadAllResources();
+        // When everything was already loaded no signal fires
+        // again, so resolve directly.
+        if (this._areAllResourcesLoaded()) whenLoaded();
+      }, 1);
     });
   }
 
@@ -312,10 +355,26 @@ export class Game {
    */
   on = (channel: string, callback: (event: GameEvent) => void) =>
     this._signals.on(channel, callback);
+  /**
+   * Appends listener that is removed after receiving the first signal.
+   */
+  once = (channel: string, callback: (event: GameEvent) => void) =>
+    this._signals.once(channel, callback);
+  /**
+   * Removes listener(s) matching given channel and callback.
+   */
+  off = (channel: string, callback: (event: GameEvent) => void) =>
+    this._signals.off(channel, callback);
 
   // Resources
   resources: Map<string, Resource> = new Map();
   private _isLoadedAllResources = false;
+  private _pendingResources = 0;
+  private _isLoadResourcesFailedEmitted = false;
+  /**
+   * How many times a failing resource is requested before giving up.
+   */
+  public maxResourceLoadAttempts = 3;
 
   /**
    * Loads resource with resource manager.
@@ -327,17 +386,30 @@ export class Game {
    * game.LoadResource('image', 'player', './resources/img/player.png');
    */
   LoadResource(type: ResourceType, uid: string, path: string) {
-    if (type === 'image') {
-      this.resources.set(uid, {
-        uid: uid,
-        type: type,
-        path: path,
-        object: undefined,
-        loaded: false,
-      });
-    } else {
-      throw new Error('Unknown resource type.');
+    if (type !== 'image') throw new Error('Unknown resource type.');
+    const existing = this.resources.get(uid);
+    if (
+      existing !== undefined &&
+      existing.path === path &&
+      (existing.loaded || existing.loading)
+    ) {
+      // Same resource already loaded or in flight: do not request it again.
+      return;
     }
+    this.resources.set(uid, {
+      uid: uid,
+      type: type,
+      path: path,
+      object: undefined,
+      loaded: false,
+      loading: false,
+      failed: false,
+      attempts: 0,
+    });
+    // A new resource was registered: the previous "all loaded" state
+    // no longer holds, so the signal may fire again for the new batch.
+    this._isLoadedAllResources = false;
+    this._isLoadResourcesFailedEmitted = false;
     this.LoadAllResources();
   }
   /**
@@ -381,47 +453,82 @@ export class Game {
     return res.object;
   }
   /**
-   * Starts loading all resources which is not loaded. Emits {@link GameEvent} at `loadAllResources` channel.
+   * Starts loading all resources which is not loaded. Emits {@link GameEvent} at `loadAllResources` channel
+   * once every registered resource is available. If some resource fails after all
+   * retries, emits at `loadResourcesFailed` channel instead, so waiters never hang.
    */
   LoadAllResources() {
-    if (this.resources.size === 0) {
-      this._signals.emit('loadAllResources', { game: this });
-      this._isLoadedAllResources = true;
-      return;
-    }
-    let resourcesCount = 0;
-    const resourceLoaded = () => {
-      resourcesCount -= 1;
-      if (resourcesCount === 0) {
-        if (!this._isLoadedAllResources) {
-          this._signals.emit('loadAllResources', { game: this });
-          this._isLoadedAllResources = true;
-        }
-      }
-    };
     this.resources.forEach(resource => {
-      if (resource.loaded) return;
+      if (resource.loaded || resource.loading) return;
       if (resource.type === 'image') {
-        // Loading image
-        const image = new Image();
-        image.src = resource.path;
-        image.addEventListener('error', () => {
-          resource.loaded = false;
-          console.error(`Cannot load ${resource.uid} resource.`);
-          resourceLoaded();
-        });
-        image.addEventListener('load', () => {
-          resource.object = image;
-          resource.loaded = true;
-          resourceLoaded();
-        });
+        this._loadImageResource(resource);
       } else {
         // Unknown type
         console.warn(`Type "${resource.type}" is unknown resources type.`);
+      }
+    });
+    this._checkAllResourcesLoaded();
+  }
+  private _loadImageResource(resource: Resource) {
+    if (this._pendingResources === 0) {
+      // A new loading round begins: re-arm the failure signal.
+      this._isLoadResourcesFailedEmitted = false;
+    }
+    resource.loading = true;
+    resource.failed = false;
+    resource.attempts = (resource.attempts ?? 0) + 1;
+    this._pendingResources += 1;
+    const image = new Image();
+    // Guard against browsers firing both 'load' and 'error' (or the
+    // same event twice) for one request.
+    let settled = false;
+    image.addEventListener('load', () => {
+      if (settled) return;
+      settled = true;
+      resource.object = image;
+      resource.loaded = true;
+      resource.loading = false;
+      this._pendingResources -= 1;
+      this._checkAllResourcesLoaded();
+    });
+    image.addEventListener('error', () => {
+      if (settled) return;
+      settled = true;
+      resource.loading = false;
+      this._pendingResources -= 1;
+      if ((resource.attempts ?? 0) < this.maxResourceLoadAttempts) {
+        // Retry the failed resource.
+        this._loadImageResource(resource);
         return;
       }
-      resourcesCount += 1;
+      resource.loaded = false;
+      resource.failed = true;
+      console.error(`Cannot load ${resource.uid} resource.`);
+      this._checkAllResourcesLoaded();
     });
+    image.src = resource.path;
+  }
+  private _areAllResourcesLoaded(): boolean {
+    if (this._pendingResources > 0) return false;
+    let allLoaded = true;
+    this.resources.forEach(resource => {
+      if (!resource.loaded) allLoaded = false;
+    });
+    return allLoaded;
+  }
+  private _checkAllResourcesLoaded() {
+    if (this._pendingResources > 0) return;
+    if (this._isLoadedAllResources) return;
+    if (this._areAllResourcesLoaded()) {
+      this._isLoadedAllResources = true;
+      this._signals.emit('loadAllResources', { game: this });
+      return;
+    }
+    // Some resources failed permanently: converge instead of waiting forever.
+    if (!this._isLoadResourcesFailedEmitted) {
+      this._isLoadResourcesFailedEmitted = true;
+      this._signals.emit('loadResourcesFailed', { game: this });
+    }
   }
 
   // GameObjects
@@ -452,6 +559,7 @@ export class Game {
     }
     if (gameObject.name === undefined)
       gameObject.name = gameObject.constructor.name;
+    gameObject.destroyed = false;
     this.gameObjects.push(gameObject);
     this.SortGameObjects();
     const gameObjectSpawnEvent: GameObjectSpawnEvent = {
@@ -473,14 +581,10 @@ export class Game {
   DestroyGameObjectByRef(gameObject: GameObject) {
     if (!(gameObject instanceof GameObject))
       throw new Error('Param gameObject must be an GameObject object!');
+    if (gameObject.destroyed) return;
     const index = this.gameObjects.indexOf(gameObject);
     if (index === -1) return;
-    const onDestroyEvent: GameObjectDestroyEvent = {
-      game: this,
-    };
-    gameObject.Destroy(onDestroyEvent);
-    this.gameObjects.splice(index, 1);
-    this.SortGameObjects();
+    this._destroyGameObjectAt(index);
   }
   /**
    * Destroys existed game object by unique id
@@ -493,16 +597,12 @@ export class Game {
     if (typeof id !== 'string') throw new Error('Param id must be string!');
     const gameObject = this.GetGameObjectById(id);
     if (gameObject === undefined) return;
+    if (gameObject.destroyed) return;
     const index = this.gameObjects.findIndex(
       element => element.id === gameObject.id
     );
     if (index === -1) return;
-    const onDestroyEvent: GameObjectDestroyEvent = {
-      game: this,
-    };
-    this.gameObjects[index].Destroy(onDestroyEvent);
-    this.gameObjects.splice(index, 1);
-    this.SortGameObjects();
+    this._destroyGameObjectAt(index);
   }
   /**
    * Destroys existed game object by index in game objects array
@@ -517,12 +617,23 @@ export class Game {
     if (index < 0) throw new Error('Index cannot be lower than 0!');
     if (index >= this.gameObjects.length)
       throw new Error('Index cannot be bigger than maximum index!');
+    if (this.gameObjects[index].destroyed) return;
+    this._destroyGameObjectAt(index);
+  }
+  /**
+   * Marks the game object at given index as destroyed, invokes its
+   * `Destroy` callback exactly once and removes it from the game.
+   */
+  private _destroyGameObjectAt(index: number) {
+    const gameObject = this.gameObjects[index];
+    // Mark before invoking the callback so a re-entrant destroy
+    // from inside the callback cannot trigger it twice.
+    gameObject.destroyed = true;
+    this.gameObjects.splice(index, 1);
     const onDestroyEvent: GameObjectDestroyEvent = {
       game: this,
     };
-    this.gameObjects[index].Destroy(onDestroyEvent);
-    this.gameObjects.splice(index, 1);
-    this.SortGameObjects();
+    gameObject.Destroy(onDestroyEvent);
   }
   /**
    * Gets all existed game objects with type equal to param.
