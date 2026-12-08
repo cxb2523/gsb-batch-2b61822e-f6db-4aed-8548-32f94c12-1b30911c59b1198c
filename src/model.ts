@@ -174,6 +174,55 @@ export function samePage(a: PageRef | null, b: PageRef | null): boolean {
 }
 
 /**
+ * The page that anchors where the reader is in an opening.
+ *
+ * A spread shows two pages; the one being read forward is the right-hand
+ * page (the front of the next leaf), so that is the anchor. When the right
+ * side is empty — the last sheet's back alone in a book without covers, or
+ * a closed back cover — the left page is the only one there. A single layout
+ * has just its one page, which `view` already puts on the right.
+ */
+export function anchorPage(position: number, layout: Layout, shape: Shape): PageRef | null {
+  const v = view(clampPosition(position, layout, shape), layout, shape);
+  return v.right ?? v.left;
+}
+
+/**
+ * Maps an opening position in one layout to the opening in another that shows
+ * the same reading page.
+ *
+ * The raw index cannot simply be carried across: the two layouts number their
+ * openings differently at the ends. A book with inside covers opens on the
+ * cover alone on a phone at -2 but beside the first page in a spread at -1;
+ * a book without covers that ends on the last sheet's back has that page
+ * alone in a spread, while a single layout only ever shows fronts. The anchor
+ * page is matched exactly wherever the target layout can show it; a back
+ * face a single page never shows maps to the same leaf's front, the closest
+ * page there; anything unexpected clamps to the target's bounds.
+ */
+export function mapLayoutPosition(
+  position: number,
+  fromLayout: Layout,
+  toLayout: Layout,
+  shape: Shape,
+): number {
+  if (fromLayout === toLayout) return clampPosition(position, toLayout, shape);
+  const anchor = anchorPage(position, fromLayout, shape);
+  const first = firstPosition(toLayout, shape);
+  const last = lastPosition(toLayout, shape);
+  if (!anchor) return first;
+  for (let p = first; p <= last; p += 1) {
+    const v = view(p, toLayout, shape);
+    if (samePage(v.right, anchor) || samePage(v.left, anchor)) return p;
+  }
+  if (anchor.kind === "back") {
+    // A single page shows a leaf's front only; stay on the same sheet.
+    return clampPosition(anchor.sheet - 1, toLayout, shape);
+  }
+  return clampPosition(position, toLayout, shape);
+}
+
+/**
  * Everything a turn needs to know before it starts.
  *
  * - `cell` is the side the moving leaf starts over, and `spine` the edge of

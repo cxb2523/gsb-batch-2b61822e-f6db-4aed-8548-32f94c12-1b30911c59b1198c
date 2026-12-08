@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>grabfold layout-switch acceptance fixture</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #e8e5dc; }
+  #book { width: 100%; }
+  .p { font: 700 22px/1.2 system-ui, sans-serif; color: #222; padding: 28px; }
+</style>
+</head>
+<body>
+  <div id="book"></div>
+  <script type="module">
+    import { Grabfold } from "/dist/index.js";
+
+    const params = new URLSearchParams(location.search);
+    // Stable, layout-independent identity of a page face.
+    window.canonical = (page) => {
+      if (!page) return null;
+      if (page.kind === "cover") return `cover:${page.side}:${page.face}`;
+      return `${page.kind}:${page.sheet}`;
+    };
+    window.book = new Grabfold(document.getElementById("book"), {
+      sheets: Number(params.get("sheets") ?? 12),
+      covers: params.get("covers") ?? "inside",
+      lastBack: params.get("lastBack") === "1",
+      layout: "auto",
+      spreadQuery: "(min-width: 640px)",
+      duration: Number(params.get("duration") ?? 240),
+      peek: false,
+      reducedMotion: false,
+      render(slot, page) {
+        const key = window.canonical(page);
+        slot.innerHTML = `<div class="p" data-canonical="${key}">${key}</div>`;
+      },
+    });
+    window.__ready = true;
+  </script>
+</body>
+</html>

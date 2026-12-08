@@ -8,6 +8,7 @@ import {
   firstPosition,
   isHardLeaf,
   lastPosition,
+  mapLayoutPosition,
   planFlight,
   route,
   view,
@@ -274,6 +275,13 @@ interface Flight {
   source: TurnEvent["source"];
   /** Only lifted by a hovering mouse: never committed, never heard. */
   peek: boolean;
+  /**
+   * Where a running `settle` was committed to: `1` lands at `plan.to`, `0`
+   * drops back to `plan.from`. Absent while the hand is still dragging.
+   */
+  settleTarget?: 0 | 1;
+  /** The event the running settle announced, re-emitted if a layout switch lands it early. */
+  turnEvent?: TurnEvent;
 }
 
 interface Drag {
@@ -294,13 +302,36 @@ interface Drag {
 const STYLE_ID = "grabfold-styles";
 
 /**
+ * Stylesheet ownership per document. Every book on a document shares the one
+ * injected stylesheet; it is removed only when the last book using this copy
+ * of the library is destroyed, so closing a book leaves no style residue and
+ * a page with several books keeps the rules while any of them lives.
+ */
+const styleOwners = new WeakMap<
+  Document,
+  { style: HTMLStyleElement; count: number; owned: boolean }
+>();
+
+/**
  * The few rules that cannot be inline styles, added once per document.
  *
  * Wrapped in :where() so they weigh nothing, and any stylesheet of the page's
  * own overrides them without a fight.
  */
 function injectStyles(doc: Document): void {
-  if (doc.getElementById(STYLE_ID)) return;
+  const current = styleOwners.get(doc);
+  if (current) {
+    current.count += 1;
+    return;
+  }
+  const existing = doc.getElementById(STYLE_ID);
+  if (existing instanceof HTMLStyleElement) {
+    // The stylesheet is already in the document — another copy of the library
+    // or a previous injection without book tracking owns it. Share it and do
+    // not remove it on destroy.
+    styleOwners.set(doc, { style: existing, count: 1, owned: false });
+    return;
+  }
   const style = doc.createElement("style");
   style.id = STYLE_ID;
   style.textContent = `
@@ -309,6 +340,17 @@ function injectStyles(doc: Document): void {
 :where(.grabfold-block-label) { font: 600 12px/1 system-ui, sans-serif; color: #fff; background: rgba(0,0,0,.72); padding: 5px 7px; border-radius: 999px; white-space: nowrap; }
 `;
   doc.head.append(style);
+  styleOwners.set(doc, { style, count: 1, owned: true });
+}
+
+/** Gives back one reference to the shared stylesheet, removing it at zero. */
+function releaseStyles(doc: Document): void {
+  const owner = styleOwners.get(doc);
+  if (!owner) return;
+  owner.count -= 1;
+  if (owner.count > 0) return;
+  styleOwners.delete(doc);
+  if (owner.owned && owner.style.isConnected) owner.style.remove();
 }
 
 /**
@@ -364,6 +406,8 @@ export class Grabfold {
   private flight: Flight | null = null;
   private drag: Drag | null = null;
   private frameRequest: number | null = null;
+  /** The one-frame draw throttle scheduled by pointer movement. */
+  private inputFrameRequest: number | null = null;
   private pending = false;
   private resolveTurn: ((landed: boolean) => void) | null = null;
   /** Set while turnTo walks a route of several turns, so nothing cuts in. */
@@ -729,13 +773,15 @@ export class Grabfold {
     }
     this.soft.setShading(this.shading());
 
-    const reshaped =
+    const shapeChanged =
       before.sheets !== this.options.sheets ||
       before.covers !== this.options.covers ||
       before.hard !== this.options.hard ||
-      before.lastBack !== this.options.lastBack ||
-      before.layout !== this.options.layout ||
-      before.binding !== this.options.binding;
+      before.lastBack !== this.options.lastBack;
+    const layoutWanted = this.resolveLayout();
+    const layoutChanged = layoutWanted !== this.currentLayout;
+    const bindingChanged = before.binding !== this.options.binding;
+    const reshaped = shapeChanged || layoutChanged || bindingChanged;
     const resized =
       reshaped ||
       before.pageRatio !== this.options.pageRatio ||
@@ -748,14 +794,21 @@ export class Grabfold {
     }
     if (!this.options.gestures || !this.options.peek) this.endPeek();
     if (resized) {
-      const from = this.position;
-      this.abandonFlight();
-      this.currentLayout = this.resolveLayout();
-      this.size = this.measure();
-      this.applyLayout();
-      this.showView(this.view);
-      this.updateCursors();
-      if (reshaped || from !== this.position) this.emitChange();
+      if (layoutChanged && !shapeChanged) {
+        // A layout switch, possibly together with size/chrome options: keep
+        // the reader's page and land any turn in flight, as the media-query
+        // path does.
+        this.changeLayout(layoutWanted);
+      } else {
+        const from = this.position;
+        this.abandonFlight();
+        this.currentLayout = layoutWanted;
+        this.size = this.measure();
+        this.applyLayout();
+        this.showView(this.view);
+        this.updateCursors();
+        if (reshaped || from !== this.position) this.emitChange();
+      }
     }
     this.applyChrome();
   }
@@ -770,6 +823,7 @@ export class Grabfold {
     this.soft.destroy?.();
     this.listeners.clear();
     this.frame.remove();
+    releaseStyles(this.doc);
   }
 
   /* -------------------------------------------------------------- layout */
@@ -1000,6 +1054,85 @@ export class Grabfold {
     if (!same) this.emit("resize", { ...size });
   }
 
+  /**
+   * Switches between spread and single — from the media query or from
+   * `setOptions({ layout })` — while keeping the reader on the same page.
+   *
+   * The place is mapped through the page identity in `model` rather than
+   * carrying the raw index, so the cover openings at either end line up and
+   * neither layout ever shows a page the other did not. A turn already running
+   * is not thrown away: its committed landing is mapped into the new layout
+   * and the sheet is closed in the same synchronous handoff `finish` uses, so
+   * the switch never leaves a half-folded leaf, a visible sheet or a moved
+   * page behind. A drag still in the hand is cancelled and the book stays at
+   * the page it was on.
+   */
+  private changeLayout(next: Layout): void {
+    if (this.destroyed || next === this.currentLayout) return;
+    const oldLayout = this.currentLayout;
+    const shape = this.shape();
+
+    const flight = this.flight;
+    const committed = flight !== null && !flight.peek && flight.settleTarget === 1;
+    const droppingBack = flight !== null && !flight.peek && flight.settleTarget === 0;
+    const turnEvent = flight?.turnEvent ?? null;
+    const routed = this.routing;
+
+    // Stop every frame loop that could draw the old layout after the switch.
+    if (this.frameRequest !== null) {
+      this.win.cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = null;
+    }
+    this.stopPeekLoop();
+    if (this.inputFrameRequest !== null) {
+      this.win.cancelAnimationFrame(this.inputFrameRequest);
+      this.inputFrameRequest = null;
+    }
+    this.pending = false;
+    // The pointer may still be down; its drag is over. The later pointerup is
+    // ignored because `drag` is null, and pointer capture releases normally.
+    this.drag = null;
+    delete this.root.dataset.dragging;
+
+    // The position the reader (or the committed turn) is heading for, expressed
+    // in the OLD layout's coordinates, then mapped to the same page in NEW.
+    let oldLanding = this.position;
+    if (flight !== null && !flight.peek) {
+      if (committed) oldLanding = flight.plan.to;
+      else if (droppingBack) oldLanding = flight.plan.from;
+    }
+    this.currentLayout = next;
+    this.raw = mapLayoutPosition(oldLanding, oldLayout, next, shape);
+    this.size = this.measure();
+    this.applyLayout();
+    this.applyChrome();
+
+    // Close the moving leaf with the same atomic handoff as finish(): the
+    // settled view takes the cells, the sheet's slots are emptied and the
+    // renderer is hidden before the next paint.
+    this.hideBlockLabel();
+    this.sheet.restingSlot.style.pointerEvents = "";
+    this.showView(this.view);
+    this.sheet.hide();
+    this.put(this.holders.resting, null);
+    this.put(this.holders.turned, null);
+    this.collect();
+    this.flight = null;
+    delete this.root.dataset.turning;
+    this.updateCursors();
+
+    const resolveTurn = this.resolveTurn;
+    this.resolveTurn = null;
+    // A single committed turn lands and its caller sees success. A route that
+    // walks several stops is stopped here: its remaining stops were planned in
+    // the old layout's coordinates, so resolving false unwinds the chain.
+    resolveTurn?.(committed && !routed);
+
+    this.emit("layout", next);
+    if (committed && turnEvent) this.emit("turn", turnEvent);
+    this.emitChange();
+  }
+
   /* --------------------------------------------------------------- pages */
 
   /** The page's own element, painted the first time it is needed. */
@@ -1202,6 +1335,8 @@ export class Grabfold {
       this.options.sound?.play(event);
       this.emit("turnstart", event);
     }
+    flight.settleTarget = target;
+    flight.turnEvent = event;
 
     const promise = new Promise<boolean>((resolve) => {
       this.resolveTurn = resolve;
@@ -1263,6 +1398,11 @@ export class Grabfold {
       this.win.cancelAnimationFrame(this.frameRequest);
       this.frameRequest = null;
     }
+    if (this.inputFrameRequest !== null) {
+      this.win.cancelAnimationFrame(this.inputFrameRequest);
+      this.inputFrameRequest = null;
+    }
+    this.pending = false;
     this.stopPeekLoop();
     this.drag = null;
     delete this.root.dataset.dragging;
@@ -1479,17 +1619,7 @@ export class Grabfold {
     on("dragstart", (event) => event.preventDefault());
 
     const onLayout = () => {
-      const next = this.resolveLayout();
-      if (next === this.currentLayout) return;
-      this.abandonFlight();
-      this.currentLayout = next;
-      this.size = this.measure();
-      this.applyLayout();
-      this.applyChrome();
-      this.showView(this.view);
-      this.updateCursors();
-      this.emit("layout", next);
-      this.emitChange();
+      this.changeLayout(this.resolveLayout());
     };
     if (this.spreadMedia) {
       this.spreadMedia.addEventListener("change", onLayout);
@@ -1627,7 +1757,8 @@ export class Grabfold {
     // Pointer events can outrun the screen; draw at most once a frame.
     if (!this.pending) {
       this.pending = true;
-      this.win.requestAnimationFrame(() => {
+      this.inputFrameRequest = this.win.requestAnimationFrame(() => {
+        this.inputFrameRequest = null;
         this.pending = false;
         if (this.flight === flight && this.drag) this.drawFlight();
       });

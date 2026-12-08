@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>grabfold layout stress harness</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #e8e5dc; }
+  #book { width: 100%; }
+  .pg { font: 700 28px/1.2 system-ui, sans-serif; color: #222; padding: 18px; }
+  .pg small { display:block; font-weight:400; font-size: 14px; color:#555; }
+</style>
+</head>
+<body>
+  <div id="book"></div>
+  <script type="module">
+    import { Grabfold } from "/dist/index.js";
+    import { webglFold } from "/dist/webgl.js";
+
+    const params = new URLSearchParams(location.search);
+    const num = (k, d) => (params.has(k) ? Number(params.get(k)) : d);
+    const str = (k, d) => (params.has(k) ? params.get(k) : d);
+
+    window.webglFold = webglFold;
+
+    // Stable, layout-independent identity of a page face.
+    window.canonical = (page) => {
+      if (!page) return null;
+      if (page.kind === "cover") return `cover:${page.side}:${page.face}`;
+      return `${page.kind}:${page.sheet}`;
+    };
+
+    window.makeBook = (overrides = {}) => {
+      const el = document.getElementById("book");
+      el.innerHTML = "";
+      const useWebgl = str("renderer", "dom") === "webgl";
+      const book = new Grabfold(el, {
+        sheets: num("sheets", 12),
+        covers: str("covers", "inside"),
+        lastBack: params.get("lastBack") === "1",
+        layout: str("layout", "auto"),
+        spreadQuery: str("query", "(min-width: 640px)"),
+        duration: num("duration", 680),
+        peek: false,
+        reducedMotion: false,
+        render(slot, page) {
+          const c = window.canonical(page);
+          slot.innerHTML = `<div class="pg" data-canonical="${c}">${c}</div>`;
+        },
+        ...(useWebgl
+          ? {
+              foldRenderer: webglFold({
+                cache: 24,
+                texture(page) {
+                  const c = document.createElement("canvas");
+                  c.width = 128;
+                  c.height = 160;
+                  const x = c.getContext("2d");
+                  x.fillStyle = "#dfe7f2";
+                  x.fillRect(0, 0, 128, 160);
+                  x.fillStyle = "#233";
+                  x.font = "bold 16px system-ui";
+                  const key = window.canonical(page);
+                  key.split(":").forEach((part, i) => x.fillText(part, 8, 40 + i * 22));
+                  return c;
+                },
+              }),
+            }
+          : {}),
+        ...overrides,
+      });
+      window.book = book;
+      return book;
+    };
+
+    window.makeBook();
+    window.__ready = true;
+  </script>
+</body>
+</html>

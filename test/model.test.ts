@@ -13,6 +13,7 @@ import {
   leftRef,
   isHardLeaf,
   leafReverse,
+  mapLayoutPosition,
   planFlight,
   rightRef,
   route,
@@ -108,6 +109,74 @@ test("a phone's cover opening reads as the spread's own opening", () => {
   // Turning a phone round on its cover must not lose the reader's place.
   assert.equal(clampPosition(-2, "spread", BOOK), -1);
   assert.equal(clampPosition(-2, "single", BOOK), -2);
+});
+
+/* ------------------------------------------------- layout crossing mapping */
+
+test("mapLayoutPosition keeps the right-hand anchor page on middle spreads", () => {
+  // A spread at k has the front of sheet k+1 on its right; the single layout
+  // shows that same front at position k, in both directions.
+  for (const p of [0, 1, 3, 7, 8]) {
+    const mapped = mapLayoutPosition(p, "spread", "single", BOOK);
+    assert.deepEqual(view(mapped, "single", BOOK).right, view(p, "spread", BOOK).right);
+    assert.equal(mapLayoutPosition(mapped, "single", "spread", BOOK), p);
+  }
+});
+
+test("inside covers map the first spread to its page one, and the phone cover back", () => {
+  // The first wide spread is [inside front cover | page 1]. Shrinking keeps
+  // the page being read (front 0), not the cover alone.
+  const mapped = mapLayoutPosition(-1, "spread", "single", BOOK);
+  assert.equal(mapped, -1);
+  assert.deepEqual(view(mapped, "single", BOOK), { left: null, right: front(0) });
+  // Expanding the phone's cover-alone opening returns to that first spread.
+  const back = mapLayoutPosition(-2, "single", "spread", BOOK);
+  assert.equal(back, -1);
+  assert.deepEqual(view(back, "spread", BOOK), { left: insideFront, right: front(0) });
+});
+
+test("hard covers map the closed ends exactly and open spreads by anchor", () => {
+  assert.equal(mapLayoutPosition(-2, "spread", "single", HARD), -2);
+  assert.deepEqual(view(-2, "single", HARD).right, outsideFront);
+  assert.equal(mapLayoutPosition(10, "spread", "single", HARD), 10);
+  assert.deepEqual(view(10, "single", HARD).right, outsideBack);
+  const mapped = mapLayoutPosition(3, "spread", "single", HARD);
+  assert.deepEqual(view(mapped, "single", HARD).right, front(4));
+  assert.equal(mapLayoutPosition(mapped, "single", "spread", HARD), 3);
+});
+
+test("a spread ending on the last back alone maps to that leaf's front on a phone", () => {
+  const even: Shape = { ...BARE, lastBack: true };
+  const mapped = mapLayoutPosition(9, "spread", "single", even);
+  // Single pages show fronts only: stay on sheet 9's front, the same leaf.
+  assert.equal(mapped, 8);
+  assert.deepEqual(view(mapped, "single", even).right, front(9));
+  assert.equal(mapLayoutPosition(7, "spread", "single", even), 7);
+});
+
+test("mapLayoutPosition always lands inside the target layout's bounds", () => {
+  const shapes: Shape[] = [BOOK, HARD, BARE, { ...BARE, lastBack: true }, { sheets: 0, covers: "none" }];
+  for (const shape of shapes) {
+    for (const from of ["spread", "single"] as const) {
+      const first = firstPosition(from, shape);
+      const last = lastPosition(from, shape);
+      for (let p = first; p <= last; p += 1) {
+        for (const to of ["spread", "single"] as const) {
+          const mapped = mapLayoutPosition(p, from, to, shape);
+          assert.ok(
+            mapped >= firstPosition(to, shape) && mapped <= lastPosition(to, shape),
+            `out of bounds ${JSON.stringify(shape)} ${from} ${p} -> ${to} ${mapped}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test("mapLayoutPosition is identity within a layout and clamps stray positions", () => {
+  assert.equal(mapLayoutPosition(3, "spread", "spread", BOOK), 3);
+  assert.equal(mapLayoutPosition(99, "single", "single", BOOK), lastPosition("single", BOOK));
+  assert.equal(mapLayoutPosition(-99, "spread", "spread", HARD), firstPosition("spread", HARD));
 });
 
 test("positions outside the book are brought back into it", () => {
