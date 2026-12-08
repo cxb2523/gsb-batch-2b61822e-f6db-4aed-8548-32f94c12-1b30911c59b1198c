@@ -16,7 +16,10 @@
  *
  * Owns world objects through the normal display container lifecycle. Add each
  * world to one update hierarchy; several viewports may observe it. The caller
- * owns the tilemap. Rays, movement and paths share isBlocked().
+ * owns the tilemap. Walls, door panels and paths share the same geometry:
+ * cast() and sight lines intersect door panels, movement and occupancy test
+ * them as swept segments, and pathfinding treats a door cell as passable once
+ * its gap clears the navigating radius.
  */
 rune.raycast.World = function(map, layer) {
 
@@ -56,6 +59,32 @@ rune.raycast.World = function(map, layer) {
      * @private
      */
     this.m_movement = new rune.geom.Point();
+
+    /**
+     * Reused obstacle list for movement and occupancy queries. Cleared and
+     * refilled per query, so long runs never accumulate allocations.
+     *
+     * @type {Array.<Object>}
+     * @private
+     */
+    this.m_obstacles = [];
+
+    /**
+     * Reused isBlocked-style callback for tilemap path searches at a fixed
+     * actor radius. One binding avoids allocating a closure per path request.
+     *
+     * @type {?Function}
+     * @private
+     */
+    this.m_radiusBlocker = null;
+
+    /**
+     * Reusable callback payload for door-clearance path searches.
+     *
+     * @type {{world: rune.raycast.World, radius: number}}
+     * @private
+     */
+    this.m_blockContext = { world: this, radius: rune.raycast.World.PATH_RADIUS };
 
     //--------------------------------------------------------------------------
     // Super call
@@ -146,8 +175,20 @@ Object.defineProperty(rune.raycast.World.prototype, "skyTexture", {
 //------------------------------------------------------------------------------
 
 /**
+ * Default navigation clearance in tiles. Grid queries treat a door cell as
+ * passable once its gap admits a circle of this radius, matching the default
+ * radius used by move() and canOccupy().
+ *
+ * @type {number}
+ */
+rune.raycast.World.PATH_RADIUS = 0.2;
+
+/**
  * Checks whether a cell blocks rays, movement and pathfinding.
  * Any tile collision flags block the entire cell. Out-of-bounds cells block.
+ * A door cell blocks while its open gap cannot admit the default navigation
+ * radius; callers knowing an actor radius use isBlockedForRadius(). Door panel
+ * geometry itself is tested continuously by cast() and move().
  *
  * @param {number} column Cell column.
  * @param {number} row Cell row.
@@ -155,19 +196,37 @@ Object.defineProperty(rune.raycast.World.prototype, "skyTexture", {
  * @returns {boolean}
  */
 rune.raycast.World.prototype.isBlocked = function(column, row) {
+    return this.isBlockedForRadius(column, row, rune.raycast.World.PATH_RADIUS);
+};
+
+/**
+ * Cell blocking rule for a known actor radius. Walls, out-of-bounds cells and
+ * tile collision flags always block; a door cell blocks only until its gap is
+ * wide enough for the circle. The rule is pure and allocation-free, so every
+ * observer and query order observes the same answer.
+ *
+ * @param {number} column Cell column.
+ * @param {number} row Cell row.
+ * @param {number} radius Non-negative collision radius in tiles.
+ *
+ * @returns {boolean}
+ */
+rune.raycast.World.prototype.isBlockedForRadius = function(column, row, radius) {
     if (!this.layer.containsCell(column, row) ||
         this.layer.getTileAt(row * this.map['widthInTiles'] + column)['allowCollisions'] !== 0) {
         return true;
     }
-    
+
     var door = this.getDoorAt(column, row);
-    return door != null && !door['isOpen'];
+    return door != null && !door.acceptsRadius(radius == null ? rune.raycast.World.PATH_RADIUS : radius);
 };
 
 /**
- * Casts against blocking wall and door cells using grid traversal.
- * Every documented field is overwritten when reusing the output object.
- * Rays touching a blocked grid corner are stopped by either adjacent cell.
+ * Casts against blocking wall cells and moving door panels using grid
+ * traversal plus segment intersection. Every documented field is overwritten
+ * when reusing the output object. Rays touching a blocked grid corner are
+ * stopped by either adjacent cell. A partly open door blocks only the covered
+ * part of its doorway; a ray through the gap continues to what lies beyond.
  *
  * @param {number} x Ray origin in tile units.
  * @param {number} y Ray origin in tile units.
@@ -180,7 +239,8 @@ rune.raycast.World.prototype.isBlocked = function(column, row) {
  * @returns {Object}
  */
 rune.raycast.World.prototype.cast = function(x, y, dx, dy, range, output) {
-    return this.m_castCells(x, y, dx, dy, range, output, false);
+    var hit = this.m_castCells(x, y, dx, dy, range, output, false);
+    return this.m_castDoors(x, y, dx, dy, hit, false);
 };
 
 /**
@@ -241,6 +301,9 @@ rune.raycast.World.prototype.trace = function(x, y, dx, dy, range, output, filte
 
 /**
  * Picks a visible interactive billboard or doorway, respecting wall occlusion.
+ * Doors are selected through their full doorway plane, including while open or
+ * partly open, so a fully open door can still be toggled closed. Shots and
+ * sight lines intersect only the remaining panel (cast/hasLineOfSight).
  *
  * @param {number} x Ray origin in tile units.
  * @param {number} y Ray origin in tile units.
@@ -256,7 +319,7 @@ rune.raycast.World.prototype.pick = function(x, y, dx, dy, range) {
     if (target != null && !this.m_isInteractive(target)) {
         target = null;
     }
-    
+
     var children = this.getChildren();
     for (var i = 0; i < children.length; i++) {
         var door = children[i];
@@ -270,7 +333,7 @@ rune.raycast.World.prototype.pick = function(x, y, dx, dy, range) {
             target = door;
         }
     }
-    
+
     return target;
 };
 
@@ -309,8 +372,10 @@ rune.raycast.World.prototype.isWithinDistance = function(a, b, range) {
 };
 
 /**
- * Checks the map-plane segment between two actors or points. Walls, closed and
- * partly open doors, out-of-map cells and custom isBlocked() rules obstruct it.
+ * Checks the map-plane segment between two actors or points. Walls and door
+ * panels obstruct it continuously: a partly open door blocks only the covered
+ * part of its doorway, so sight through the gap is reported as soon as the gap
+ * exists. Out-of-map cells and custom isBlocked() rules obstruct the segment.
  * An optional field of view checks facing before casting. Omitting it retains
  * an unrestricted sight query. Elevation and visual transparency are ignored.
  *
@@ -553,12 +618,14 @@ rune.raycast.World.prototype.canOccupy = function(actor, position) {
         return false;
     }
     return !this.m_overlapsWall(position.x, position.y, radius) &&
-        !this.m_overlapsSurfaces(this.m_getSolidSurfaces(actor), position.x, position.y, 0, 0, radius);
+        !this.m_overlapsObstacles(actor, position.x, position.y, 0, 0, radius);
 };
 
 /**
- * Moves an object with circular wall/surface collision and axis sliding.
- * Small displacement steps prevent tunneling through blocked cells.
+ * Moves an object with circular wall/panel/surface collision and axis sliding.
+ * Small displacement steps prevent tunneling through blocked cells. Door
+ * panels are swept like solid surfaces, so a circle slips through the open
+ * gap only once it is wide enough for its diameter.
  *
  * @param {Object} object Actor whose x and y coordinates are updated.
  * @param {number} dx Horizontal displacement in tiles.
@@ -582,16 +649,15 @@ rune.raycast.World.prototype.move = function(object, dx, dy, radius) {
     if (!isFinite(steps)) {
         throw new RangeError("Movement displacement is too large.");
     }
-    var surfaces = this.m_getSolidSurfaces(object);
     dx /= steps;
     dy /= steps;
     for (var i = 0; i < steps; i++) {
         if (!this.m_overlapsWall(object.x + dx, object.y, radius) &&
-            !this.m_overlapsSurfaces(surfaces, object.x, object.y, dx, 0, radius)) {
+            !this.m_overlapsObstacles(object, object.x, object.y, dx, 0, radius)) {
             object.x += dx;
         }
         if (!this.m_overlapsWall(object.x, object.y + dy, radius) &&
-            !this.m_overlapsSurfaces(surfaces, object.x, object.y, 0, dy, radius)) {
+            !this.m_overlapsObstacles(object, object.x, object.y, 0, dy, radius)) {
             object.y += dy;
         }
     }
@@ -643,18 +709,21 @@ rune.raycast.World.prototype.moveTowards = function(actor, destination, distance
  * @param {number} goalX Goal x in tiles.
  * @param {number} goalY Goal y in tiles.
  * @param {boolean} [diagonal=false] Whether diagonal steps are allowed.
+ * @param {number} [radius] Actor clearance in tiles; defaults to PATH_RADIUS.
  *
  * @returns {?rune.util.Path}
  */
-rune.raycast.World.prototype.getPath = function(startX, startY, goalX, goalY, diagonal) {
+rune.raycast.World.prototype.getPath = function(startX, startY, goalX, goalY, diagonal, radius) {
     if (!this.layer.containsCell(Math.floor(startX), Math.floor(startY)) ||
         !this.layer.containsCell(Math.floor(goalX), Math.floor(goalY))) {
         return null;
     }
     var tileWidth = this.map['tileWidth'];
     var tileHeight = this.map['tileHeight'];
+    var blocked = radius == null ? this.isBlocked :
+        this.m_createRadiusBlocker(Math.max(0, isFinite(radius) ? radius : rune.raycast.World.PATH_RADIUS));
     var path = this.layer.getPath(startX * tileWidth, startY * tileHeight, goalX * tileWidth, goalY * tileHeight,
-        diagonal, this.isBlocked, this);
+        diagonal, blocked, this);
     if (path != null) {
         for (var i = 0; i < path.length; i++) {
             var point = path.getAt(i);
@@ -667,7 +736,8 @@ rune.raycast.World.prototype.getPath = function(startX, startY, goalX, goalY, di
 
 /**
  * Finds a path between actors or points without extracting their coordinates.
- * Uses the same blocking rules and tile-unit cell centers as getPath().
+ * Uses the same blocking rules and tile-unit cell centers as getPath(). When
+ * the start actor reports a radius, door clearance is evaluated for it.
  *
  * @param {Object} start Starting actor or point with x and y in tiles.
  * @param {Object} goal Target actor or point with x and y in tiles.
@@ -676,7 +746,8 @@ rune.raycast.World.prototype.getPath = function(startX, startY, goalX, goalY, di
  * @returns {?rune.util.Path} Path, or null when no route is available.
  */
 rune.raycast.World.prototype.getPathBetweenPoints = function(start, goal, diagonal) {
-    return this.getPath(start.x, start.y, goal.x, goal.y, diagonal);
+    var radius = typeof start.radius === "number" && isFinite(start.radius) ? start.radius : undefined;
+    return this.getPath(start.x, start.y, goal.x, goal.y, diagonal, radius);
 };
 
 //------------------------------------------------------------------------------
@@ -735,9 +806,10 @@ rune.raycast.World.prototype.dispose = function() {
 //------------------------------------------------------------------------------
 
 /**
- * Casts against visible wall and door surfaces for perspective rendering.
- * Unlike cast(), a partly open door reveals its opening visually; gameplay
- * queries deliberately keep its entire cell blocked until it is fully open.
+ * Casts against visible wall cells and door panels for perspective rendering.
+ * Gameplay and rendering share the same continuous panel intersection
+ * (m_castDoors): a partly open door projects only its remaining panel, while
+ * its gap reveals whatever lies beyond. Invisible doors are skipped here only.
  *
  * @param {number} x Ray origin x.
  * @param {number} y Ray origin y.
@@ -753,31 +825,7 @@ rune.raycast.World.prototype.dispose = function() {
  */
 rune.raycast.World.prototype.castView = function(x, y, dx, dy, range, output) {
     var hit = this.m_castCells(x, y, dx, dy, range, output, true);
-    var children = this.getChildren();
-    for (var i = 0; i < children.length; i++) {
-        var door = children[i];
-        if (!(door instanceof rune.raycast.Door) || door['isOpen'] || !door.visible) {
-            continue;
-        }
-        var distance = door.getRayDistance(x, y, dx, dy);
-        if (distance < 0 || distance > hit.distance || (hit.hit && distance === hit.distance)) {
-            continue;
-        }
-        var px = x + dx * distance;
-        var py = y + dy * distance;
-        var u = door.getTextureOffset(px, py);
-        if (u < 0 || u >= 1) {
-            continue;
-        }
-        this.m_resetHit(hit, x, y, dx, dy, distance);
-        hit.hit = true;
-        hit.object = door;
-        hit.column = door.x;
-        hit.row = door.y;
-        hit.side = door.orientation === rune.raycast.Door.VERTICAL ? 0 : 1;
-        hit.u = u;
-    }
-    return hit;
+    return this.m_castDoors(x, y, dx, dy, hit, true);
 };
 
 //------------------------------------------------------------------------------
@@ -952,27 +1000,42 @@ rune.raycast.World.prototype.m_resetHit = function(hit, x, y, dx, dy, distance) 
  * The list is local to the query so adding, removing or changing surfaces
  * requires no persistent collision cache or invalidation rules.
  *
+ * Selects active solid surfaces and moving door panels once for a movement
+ * or occupancy query. The list is reused across queries so steady-state
+ * movement allocates nothing; adding, removing or changing obstacles needs
+ * no invalidation.
+ *
  * @param {Object} actor Moving object to exclude.
  *
- * @returns {Array.<rune.raycast.Surface>}
+ * @returns {Array.<Object>}
  * @private
  */
-rune.raycast.World.prototype.m_getSolidSurfaces = function(actor) {
+rune.raycast.World.prototype.m_getObstacles = function(actor) {
+    var obstacles = this.m_obstacles;
+    obstacles.length = 0;
     var children = this.getChildren();
-    var surfaces = [];
     for (var i = 0; i < children.length; i++) {
         var object = children[i];
-        if (object !== actor && object instanceof rune.raycast.Surface && object.active && object.solid) {
-            surfaces.push(object);
+        if (object === actor) {
+            continue;
+        }
+        if (object instanceof rune.raycast.Door) {
+            if (object.getClearance() < 1) {
+                obstacles.push(object);
+            }
+        } else if (object instanceof rune.raycast.Surface && object.active && object.solid) {
+            obstacles.push(object);
         }
     }
-    return surfaces;
+    return obstacles;
 };
 
 /**
- * Tests a displacement against the selected solid planes.
+ * Tests a displacement against the selected solid surfaces and door panels.
+ * Both obstacle kinds implement blocksMovement() with the same swept-circle
+ * contract, so doors and surfaces resolve identically and continuously.
  *
- * @param {Array.<rune.raycast.Surface>} surfaces Collision candidates.
+ * @param {Object} actor Moving object to exclude.
  * @param {number} x Start X in tiles.
  * @param {number} y Start Y in tiles.
  * @param {number} dx Displacement X in tiles.
@@ -982,9 +1045,10 @@ rune.raycast.World.prototype.m_getSolidSurfaces = function(actor) {
  * @returns {boolean}
  * @private
  */
-rune.raycast.World.prototype.m_overlapsSurfaces = function(surfaces, x, y, dx, dy, radius) {
-    for (var i = 0; i < surfaces.length; i++) {
-        if (surfaces[i].blocksMovement(x, y, dx, dy, radius)) {
+rune.raycast.World.prototype.m_overlapsObstacles = function(actor, x, y, dx, dy, radius) {
+    var obstacles = this.m_getObstacles(actor);
+    for (var i = 0; i < obstacles.length; i++) {
+        if (obstacles[i].blocksMovement(x, y, dx, dy, radius)) {
             return true;
         }
     }
@@ -992,7 +1056,10 @@ rune.raycast.World.prototype.m_overlapsSurfaces = function(surfaces, x, y, dx, d
 };
 
 /**
- * Tests a circle against the nearest points on blocked cells.
+ * Tests a circle against the nearest points on blocked wall cells. Empty-cell
+ * doors are skipped here because their panel geometry is tested continuously
+ * by m_overlapsObstacles(); every other cell uses isBlocked(), so tile walls,
+ * out-of-bounds cells and custom overrides stay solid.
  *
  * @param {number} x Center x in tiles.
  * @param {number} y Center y in tiles.
@@ -1004,7 +1071,8 @@ rune.raycast.World.prototype.m_overlapsSurfaces = function(surfaces, x, y, dx, d
 rune.raycast.World.prototype.m_overlapsWall = function(x, y, radius) {
     for (var row = Math.floor(y - radius); row <= Math.floor(y + radius); row++) {
         for (var column = Math.floor(x - radius); column <= Math.floor(x + radius); column++) {
-            if (!this.isBlocked(column, row)) {
+            if ((this.getDoorAt(column, row) != null && !this.m_isWallCell(column, row)) ||
+                !this.isBlocked(column, row)) {
                 continue;
             }
             if (this.m_overlapsCell(x, y, radius, column, row)) {
@@ -1034,8 +1102,9 @@ rune.raycast.World.prototype.m_overlapsCell = function(x, y, radius, column, row
 };
 
 /**
- * Traverses blocking cells. Rendering can skip door cells to project their planes.
- * Doors must be placed in empty wall-layer cells.
+ * Traverses blocking wall cells. Door cells are always skipped here because
+ * m_castDoors() intersects their moving panel segments afterwards, shared by
+ * gameplay rays and the view projection. Doors occupy empty wall-layer cells.
  *
  * @param {number} x Ray origin x.
  * @param {number} y Ray origin y.
@@ -1043,7 +1112,8 @@ rune.raycast.World.prototype.m_overlapsCell = function(x, y, radius, column, row
  * @param {number} dy Ray direction y.
  * @param {number|undefined} range Maximum ray parameter.
  * @param {Object|undefined} output Reusable result.
- * @param {boolean} ignoreDoors Whether to skip door cells.
+ * @param {boolean} ignoreDoors Retained for signature compatibility; door
+ *                              panels are always intersected separately.
  *
  * @returns {Object}
  * @private
@@ -1054,7 +1124,7 @@ rune.raycast.World.prototype.m_castCells = function(x, y, dx, dy, range, output,
         !isFinite(x) || !isFinite(y) || !isFinite(dx) || !isFinite(dy) || !isFinite(range)) {
         throw new RangeError("Ray queries require finite positions, directions and range.");
     }
-    
+
     var hit = this.m_resetHit(output || {}, x, y, dx, dy, range);
     var column = Math.floor(x);
     var row = Math.floor(y);
@@ -1067,10 +1137,8 @@ rune.raycast.World.prototype.m_castCells = function(x, y, dx, dy, range, output,
     var distance = 0;
     var side = 0;
     while (distance <= range) {
-        if (this.m_isBlockingCell(column, row, ignoreDoors)) {
-            var door = this.getDoorAt(column, row);
-            hit.object = door != null && !door['isOpen'] && this.layer.containsCell(column, row) &&
-                this.layer.getTileAt(row * this.map['widthInTiles'] + column)['allowCollisions'] === 0 ? door : null;
+        if (this.m_isBlockingCell(column, row)) {
+            hit.object = null;
             hit.hit = true;
             hit.distance = distance;
             hit.x = x + dx * distance;
@@ -1085,13 +1153,13 @@ rune.raycast.World.prototype.m_castCells = function(x, y, dx, dy, range, output,
             }
             return hit;
         }
-        
+
         if (sideX === Infinity && sideY === Infinity) {
             break;
         }
-        
+
         // At a grid corner, either adjacent wall must stop the ray.
-        if (sideX < sideY || (sideX === sideY && this.m_isBlockingCell(column + stepX, row, ignoreDoors))) {
+        if (sideX < sideY || (sideX === sideY && this.m_isBlockingCell(column + stepX, row))) {
             distance = sideX;
             sideX += deltaX;
             column += stepX;
@@ -1107,22 +1175,98 @@ rune.raycast.World.prototype.m_castCells = function(x, y, dx, dy, range, output,
 };
 
 /**
- * Applies the world blocking rule while optionally replacing a door cell with
- * its visual plane. Real walls and custom blockers at open doors stay solid.
+ * Applies the blocking rule for grid traversal. Door cells placed in empty
+ * wall cells never block as cells: their panels are intersected as finite
+ * segments by m_castDoors(). Every other cell uses isBlocked(), so tile walls,
+ * collision-flagged tiles, out-of-bounds cells and custom overrides stay solid.
  *
  * @param {number} column Cell column.
  * @param {number} row Cell row.
- * @param {boolean} ignoreDoors Whether to project door surfaces separately.
  *
  * @returns {boolean}
  * @private
  */
-rune.raycast.World.prototype.m_isBlockingCell = function(column, row, ignoreDoors) {
-    if (!this.isBlocked(column, row)) {
+rune.raycast.World.prototype.m_isBlockingCell = function(column, row) {
+    if (this.getDoorAt(column, row) != null && !this.m_isWallCell(column, row)) {
         return false;
     }
-    
-    var door = ignoreDoors ? this.getDoorAt(column, row) : null;
-    return door == null || door['isOpen'] || !this.layer.containsCell(column, row) ||
+    return this.isBlocked(column, row);
+};
+
+/**
+ * Checks whether a cell is a real wall cell regardless of doors. Out-of-map
+ * cells and any tile collision flags are solid.
+ *
+ * @param {number} column Cell column.
+ * @param {number} row Cell row.
+ *
+ * @returns {boolean}
+ * @private
+ */
+rune.raycast.World.prototype.m_isWallCell = function(column, row) {
+    return !this.layer.containsCell(column, row) ||
         this.layer.getTileAt(row * this.map['widthInTiles'] + column)['allowCollisions'] !== 0;
+};
+
+/**
+ * Intersects every door panel with the ray and records the nearest panel hit.
+ * The same routine backs gameplay cast()/trace()/hasLineOfSight() and the view
+ * projection, so the remaining panel and the open gap are reported identically
+ * to shots, sight, pathing and rendering. Wall cells win distance ties,
+ * preserving the original corner semantics; a nearer panel replaces the
+ * current hit. The view pass additionally requires the door to be visible.
+ *
+ * @param {number} x Ray origin x.
+ * @param {number} y Ray origin y.
+ * @param {number} dx Ray direction x.
+ * @param {number} dy Ray direction y.
+ * @param {Object} hit Result produced by m_castCells(), updated in place.
+ * @param {boolean} viewPass Whether this is the view projection pass.
+ *
+ * @returns {Object}
+ * @private
+ */
+rune.raycast.World.prototype.m_castDoors = function(x, y, dx, dy, hit, viewPass) {
+    var children = this.getChildren();
+    for (var i = 0; i < children.length; i++) {
+        var door = children[i];
+        if (!(door instanceof rune.raycast.Door) || (viewPass && !door['visible'])) {
+            continue;
+        }
+        var distance = door.getPanelRayDistance(x, y, dx, dy);
+        if (distance < 0 || distance > hit.distance || (hit.hit && distance === hit.distance)) {
+            continue;
+        }
+        this.m_resetHit(hit, x, y, dx, dy, distance);
+        hit.hit = true;
+        hit.object = door;
+        hit.column = door.x;
+        hit.row = door.y;
+        hit.side = door.orientation === rune.raycast.Door.VERTICAL ? 0 : 1;
+        hit.u = door.getTextureOffset(hit.x, hit.y);
+    }
+    return hit;
+};
+
+/**
+ * Creates (once) and binds an isBlocked-style callback for a fixed radius, so
+ * tilemap path searches apply per-actor door clearance without allocating a
+ * closure per path request.
+ *
+ * @param {number} radius Actor collision radius in tiles.
+ *
+ * @returns {Function}
+ * @private
+ */
+rune.raycast.World.prototype.m_createRadiusBlocker = function(radius) {
+    var context = this.m_blockContext;
+    context.radius = radius;
+    var blocker = this.m_radiusBlocker;
+    if (blocker == null) {
+        blocker = function(column, row) {
+            return context.world.isBlockedForRadius(column, row, context.radius);
+        };
+        this.m_radiusBlocker = blocker;
+    }
+    return blocker;
 };

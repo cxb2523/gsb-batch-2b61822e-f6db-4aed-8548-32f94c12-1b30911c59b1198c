@@ -517,7 +517,7 @@ rune.raycast.Navigator.prototype.m_updateWandering = function(world, remaining) 
             return;
         }
         
-        if (world.isBlocked(Math.floor(this.m_destination.x), Math.floor(this.m_destination.y))) {
+        if (this.m_isCellBlocked(world, Math.floor(this.m_destination.x), Math.floor(this.m_destination.y))) {
             this.m_destination = null;
             this.m_blocked = true;
             return;
@@ -596,7 +596,8 @@ rune.raycast.Navigator.prototype.m_getWaypoint = function() {
  * Searches reachable cells in breadth-first order. Prefers the shortest route
  * reaching safeDistance, otherwise the cell farthest from the threat. Each cell
  * is visited once and the search is limited to searchDistance route steps.
- * Uses World.isBlocked without changing map data or adding game-specific rules.
+ * Uses World.isBlockedForRadius without changing map data or adding
+ * game-specific rules.
  *
  * @param {rune.raycast.World} world Movement world.
  *
@@ -606,7 +607,7 @@ rune.raycast.Navigator.prototype.m_getWaypoint = function() {
 rune.raycast.Navigator.prototype.m_findEscapePath = function(world) {
     var column = Math.floor(this.actor.x);
     var row = Math.floor(this.actor.y);
-    if (!world.layer.containsCell(column, row) || world.isBlocked(column, row)) {
+    if (!world.layer.containsCell(column, row) || this.m_isCellBlocked(world, column, row)) {
         return null;
     }
     
@@ -645,7 +646,7 @@ rune.raycast.Navigator.prototype.m_findEscapePath = function(world) {
                 continue;
             }
             visited[key] = true;
-            if (world.layer.containsCell(x, y) && !world.isBlocked(x, y)) {
+            if (world.layer.containsCell(x, y) && !this.m_isCellBlocked(world, x, y)) {
                 nodes.push({column: x, row: y, parent: i, depth: node.depth + 1});
             }
         }
@@ -693,7 +694,7 @@ rune.raycast.Navigator.prototype.m_chooseDestination = function(world) {
     for (var i = 0; i < directions.length; i++) {
         var x = column + directions[i][0];
         var y = row + directions[i][1];
-        if (world.isBlocked(x, y)) {
+        if (this.m_isCellBlocked(world, x, y)) {
             continue;
         }
         var point = new rune.geom.Point(x + 0.5, y + 0.5);
@@ -707,6 +708,25 @@ rune.raycast.Navigator.prototype.m_chooseDestination = function(world) {
     this.m_destination = choices.length > 0 ? choices[Math.floor(Math.random() * choices.length)] : back;
     this.m_previous = center;
     return this.m_destination != null;
+};
+
+/**
+ * Applies the actor's own collision radius to a grid blocking query, so door
+ * clearance during wandering and flee searches matches movement and
+ * pathfinding. Actors without a radius fall back to the world's default
+ * navigation radius.
+ *
+ * @param {rune.raycast.World} world Movement world.
+ * @param {number} column Cell column.
+ * @param {number} row Cell row.
+ *
+ * @returns {boolean}
+ * @private
+ */
+rune.raycast.Navigator.prototype.m_isCellBlocked = function(world, column, row) {
+    var radius = typeof this.actor.radius === "number" && isFinite(this.actor.radius) ?
+        this.actor.radius : rune.raycast.World.PATH_RADIUS;
+    return world.isBlockedForRadius(column, row, radius);
 };
 
 /**
