@@ -1,0 +1,320 @@
+---
+/**
+ * A running Thoth Flow canvas inside a docs page. It uses the framework-free
+ * `mount()` entry, so pages ship no framework runtime. The canvas follows the
+ * site's light/dark theme, and a tab bar switches between demo scenes.
+ */
+interface Props {
+  /** Scene shown first: workflow, schema, org or mindmap. */
+  scene?: string
+  /** Also offer the scene's larger sizes, with frame stats (the playground). */
+  sizes?: boolean
+  /** Offer the renderer switch: WebGL2, the Canvas 2D fallback, or a simulated device without WebGL2. */
+  renderers?: boolean
+  /** Show the minimap, with a button to hide it. */
+  minimap?: boolean
+  /** Offer switches for edge path shapes, labels, arrowheads and the controls panel. */
+  features?: boolean
+  tall?: boolean
+}
+const { scene = 'workflow', sizes = false, renderers = false, minimap = false, features = false, tall = false } = Astro.props
+---
+
+<figure
+  class:list={['tf-demo', 'not-content', { 'tf-demo--tall': tall }]}
+  data-scene={scene}
+  data-sizes={sizes ? '' : undefined}
+  data-renderers={renderers ? '' : undefined}
+  data-minimap={minimap ? '' : undefined}
+  data-features={features ? '' : undefined}
+>
+  <div class="tf-demo__bar">
+    <div class="tf-demo__tabs" role="tablist" aria-label="Diagram type"></div>
+    <div class="tf-demo__sizes" role="group" aria-label="Node count"></div>
+    <span class="tf-demo__stats"></span>
+  </div>
+  <div class="tf-demo__bar tf-demo__bar--renderer" hidden>
+    <span class="tf-demo__label">Renderer</span>
+    <div class="tf-demo__renderers" role="group" aria-label="Renderer"></div>
+    <button type="button" class="tf-demo__toggle" hidden>Minimap</button>
+  </div>
+  <div class="tf-demo__bar tf-demo__bar--renderer tf-demo__bar--features" hidden>
+    <span class="tf-demo__label">Edges</span>
+    <div class="tf-demo__paths" role="group" aria-label="Edge path"></div>
+    <div class="tf-demo__switches" role="group" aria-label="Features"></div>
+  </div>
+  <div class="tf-demo__canvas"></div>
+  <figcaption class="tf-demo__caption"></figcaption>
+</figure>
+
+<script>
+  import { addEdge, applyEdgeChanges, applyNodeChanges, mount, type FlowEdge, type FlowHandle, type FlowNode, type Viewport } from 'thoth-flow'
+  import { PALETTES, SCENES, sceneById, type ThemeName } from '@examples/shared'
+  import type { ControlsOptions, EdgePathType, EdgeRenderers, MiniMapOptions, RGBA } from 'thoth-flow'
+
+  type Mode = 'webgl2' | 'canvas2d' | 'no-gpu'
+  const MODES: { id: Mode; label: string }[] = [
+    { id: 'webgl2', label: 'WebGL2 · GPU' },
+    { id: 'canvas2d', label: 'Canvas 2D · CPU' },
+    { id: 'no-gpu', label: 'No GPU (simulated)' },
+  ]
+  const RENDERER_NAMES = { webgl2: 'WebGL2', canvas2d: 'Canvas 2D' } as const
+
+  const rgba = (c: RGBA, alpha = c[3]) => `rgba(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)},${alpha})`
+  /** Minimap colours that match the site theme. */
+  const minimapLook = (theme: ThemeName): MiniMapOptions => {
+    const p = PALETTES[theme]
+    return {
+      backgroundColor: rgba(p.card),
+      borderColor: rgba(p.border),
+      maskColor: theme === 'dark' ? 'rgba(0,0,0,0.35)' : 'rgba(100,116,139,0.16)',
+      maskStrokeColor: rgba(p.accent, 0.9),
+    }
+  }
+
+  const PATHS: { id: EdgePathType; label: string }[] = [
+    { id: 'smoothstep', label: 'Smooth step' },
+    { id: 'step', label: 'Step' },
+    { id: 'straight', label: 'Straight' },
+    { id: 'bezier', label: 'Bezier' },
+  ]
+  const LABELS = ['next', '1 : n', 'calls', 'owns']
+  const controlsLook = (theme: ThemeName): ControlsOptions => {
+    const p = PALETTES[theme]
+    return { backgroundColor: rgba(p.card), color: rgba(p.text) }
+  }
+
+  const currentTheme = (): ThemeName => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
+
+  function button(label: string, onClick: () => void): HTMLButtonElement {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = label
+    b.onclick = onClick
+    return b
+  }
+
+  /**
+   * Runs `start` as if this browser had no WebGL at all: WebGL contexts come
+   * back as null, exactly like on a device without a usable GPU. Only canvases
+   * created during `start` are affected.
+   */
+  function withoutWebGL<T>(start: () => T): T {
+    const original = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...rest: unknown[]) {
+      if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') return null
+      return (original as (...args: unknown[]) => unknown).call(this, type, ...rest)
+    } as typeof original
+    try {
+      return start()
+    } finally {
+      HTMLCanvasElement.prototype.getContext = original
+    }
+  }
+
+  for (const host of document.querySelectorAll<HTMLElement>('.tf-demo')) {
+    const tabs = host.querySelector<HTMLElement>('.tf-demo__tabs')!
+    const sizeGroup = host.querySelector<HTMLElement>('.tf-demo__sizes')!
+    const stats = host.querySelector<HTMLElement>('.tf-demo__stats')!
+    const canvas = host.querySelector<HTMLElement>('.tf-demo__canvas')!
+    const caption = host.querySelector<HTMLElement>('.tf-demo__caption')!
+    const rendererBar = host.querySelector<HTMLElement>('.tf-demo__bar--renderer')!
+    const rendererGroup = host.querySelector<HTMLElement>('.tf-demo__renderers')!
+    const withSizes = host.dataset.sizes !== undefined
+    const withRenderers = host.dataset.renderers !== undefined
+    const withMinimap = host.dataset.minimap !== undefined
+    const withFeatures = host.dataset.features !== undefined
+    let path: EdgePathType = 'smoothstep'
+    let labels = false
+    let arrows = false
+    let controls = false
+    const minimapToggle = host.querySelector<HTMLButtonElement>('.tf-demo__toggle')!
+    let showMinimap = withMinimap
+
+    let scene = sceneById(host.dataset.scene ?? 'workflow')
+    let count = scene.sizes[0] ?? 20
+    let theme = currentTheme()
+    let mode: Mode = 'webgl2'
+    let nodes: FlowNode[] = []
+    let edges: FlowEdge[] = []
+    let notice = ''
+
+    const look = () => {
+      const palette = PALETTES[theme]
+      canvas.style.background = palette.canvas
+      const { nodeTypes, edgeTypes } = scene.renderers(theme)
+      // Every edge renderer of the scene draws with the chosen path shape.
+      const shaped = Object.fromEntries(Object.entries(edgeTypes).map(([key, renderer]) => [key, { ...renderer, path }])) as EdgeRenderers
+      return {
+        nodeTypes,
+        edgeTypes: withFeatures ? shaped : edgeTypes,
+        background: { gap: 20, size: 1.5, color: palette.dots },
+        minimap: showMinimap ? minimapLook(theme) : false,
+        controls: controls ? controlsLook(theme) : false,
+      }
+    }
+    /** Labels and arrowheads live on the edge data, so they are applied when a scene loads or a switch changes. */
+    const decorate = (list: FlowEdge[]): FlowEdge[] => {
+      if (!withFeatures) return list
+      const p = PALETTES[theme]
+      return list.map((edge, i) => ({
+        ...edge,
+        label: labels ? LABELS[i % LABELS.length] : undefined,
+        labelStyle: { color: p.muted },
+        labelBgStyle: { fill: PALETTES[theme].canvas },
+        markerEnd: arrows ? 'arrowclosed' : undefined,
+      }))
+    }
+    const showCaption = () => {
+      caption.textContent = notice ? `${notice} ${scene.blurb}` : scene.blurb
+      caption.classList.toggle('tf-demo__caption--notice', notice !== '')
+    }
+
+    let flow: FlowHandle
+    const start = (viewport?: Viewport): FlowHandle => {
+      const created = () =>
+        mount(canvas, {
+          nodes,
+          edges,
+          ...look(),
+          ...(viewport ? { defaultViewport: viewport } : {}),
+          minZoom: 0.002,
+          renderer: mode === 'canvas2d' ? 'canvas2d' : 'webgl2',
+          onNodesChange: (changes) => flow.update({ nodes: (nodes = applyNodeChanges(changes, nodes)) }),
+          onEdgesChange: (changes) => flow.update({ edges: (edges = applyEdgeChanges(changes, edges)) }),
+          onConnect: (connection) => flow.update({ edges: (edges = addEdge(connection, edges)) }),
+          onFrame: (s) => {
+            if (!withSizes && !withRenderers) return
+            stats.textContent = `${s.visibleNodes.toLocaleString()} / ${s.totalNodes.toLocaleString()} on screen · ${s.frameMs.toFixed(1)} ms · ${RENDERER_NAMES[s.renderer]}`
+          },
+          onFallback: () => {
+            notice = 'WebGL2 is not available here, so this canvas switched to the Canvas 2D fallback.'
+            showCaption()
+          },
+          onError: (error) => {
+            canvas.replaceChildren(
+              Object.assign(document.createElement('p'), {
+                className: 'tf-demo__fallback',
+                textContent: `The canvas could not start here: ${error.message}`,
+              }),
+            )
+          },
+        })
+      return mode === 'no-gpu' ? withoutWebGL(created) : created()
+    }
+    flow = start()
+
+    const load = () => {
+      ;({ nodes, edges } = scene.build(count))
+      edges = decorate(edges)
+      flow.update({ nodes, edges, ...look() })
+      showCaption()
+      for (const b of tabs.children) b.setAttribute('aria-selected', String((b as HTMLElement).dataset.id === scene.id))
+      sizeGroup.replaceChildren(
+        ...(withSizes
+          ? scene.sizes.map((n) => {
+              const b = button(n.toLocaleString(), () => {
+                count = n
+                load()
+              })
+              b.setAttribute('aria-pressed', String(n === count))
+              return b
+            })
+          : []),
+      )
+      requestAnimationFrame(() => flow.fitView({ padding: 0.12 }))
+    }
+
+    for (const s of SCENES) {
+      const b = button(s.label, () => {
+        if (s === scene) return
+        // Keep the playground's size step (small / 1k / 5k / 10k) when switching scenes.
+        const step = Math.max(0, scene.sizes.indexOf(count))
+        scene = s
+        count = s.sizes[step] ?? s.sizes[0] ?? 20
+        load()
+      })
+      b.dataset.id = s.id
+      b.setAttribute('role', 'tab')
+      tabs.append(b)
+    }
+
+    if (withMinimap) {
+      rendererBar.hidden = false
+      minimapToggle.hidden = false
+      minimapToggle.setAttribute('aria-pressed', String(showMinimap))
+      minimapToggle.onclick = () => {
+        showMinimap = !showMinimap
+        minimapToggle.setAttribute('aria-pressed', String(showMinimap))
+        flow.update({ minimap: showMinimap ? minimapLook(theme) : false })
+      }
+    }
+    if (!withRenderers) host.querySelector<HTMLElement>('.tf-demo__label')!.hidden = !withRenderers
+
+    if (withFeatures) {
+      host.querySelector<HTMLElement>('.tf-demo__bar--features')!.hidden = false
+      const pathButtons = PATHS.map(({ id, label }) => {
+        const b = button(label, () => {
+          path = id
+          pathButtons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)))
+          flow.update(look())
+        })
+        b.setAttribute('aria-pressed', String(id === path))
+        return b
+      })
+      host.querySelector<HTMLElement>('.tf-demo__paths')!.replaceChildren(...pathButtons)
+      const toggle = (label: string, get: () => boolean, set: (on: boolean) => void) => {
+        const b = button(label, () => {
+          set(!get())
+          b.setAttribute('aria-pressed', String(get()))
+        })
+        b.setAttribute('aria-pressed', String(get()))
+        return b
+      }
+      host.querySelector<HTMLElement>('.tf-demo__switches')!.replaceChildren(
+        toggle('Labels', () => labels, (on) => {
+          labels = on
+          flow.update({ edges: (edges = decorate(edges)) })
+        }),
+        toggle('Arrows', () => arrows, (on) => {
+          arrows = on
+          flow.update({ edges: (edges = decorate(edges)) })
+        }),
+        toggle('Controls', () => controls, (on) => {
+          controls = on
+          flow.update({ controls: on ? controlsLook(theme) : false })
+        }),
+      )
+    }
+
+    if (withRenderers) {
+      rendererBar.hidden = false
+      const buttons = MODES.map(({ id, label }) => {
+        const b = button(label, () => {
+          if (id === mode) return
+          mode = id
+          notice = ''
+          // The renderer is chosen when the canvas starts, so switching starts a new one with the same data.
+          const viewport = flow.getViewport()
+          flow.destroy()
+          flow = start(viewport)
+          showCaption()
+          buttons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)))
+        })
+        b.setAttribute('aria-pressed', String(id === mode))
+        return b
+      })
+      rendererGroup.replaceChildren(...buttons)
+    }
+    load()
+
+    // Follow Starlight's theme switch.
+    new MutationObserver(() => {
+      const next = currentTheme()
+      if (next === theme) return
+      theme = next
+      edges = decorate(edges)
+      flow.update({ edges, ...look() })
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+  }
+</script>
