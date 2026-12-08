@@ -1,0 +1,14 @@
+/doc
+/docs
+/dev
+/examples
+/.github
+/.idea
+.babelrc
+.gitattributes
+.gitignore
+tsconfig.json
+webpack.config.js
+.prettierrc
+.eslintignore
+.eslintrc.js
