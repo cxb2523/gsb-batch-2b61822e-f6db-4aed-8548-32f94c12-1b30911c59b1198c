@@ -6,7 +6,7 @@ import createWorldNpc, { WorldNpc } from './worldNpc';
 import state from '../../state/state';
 import type { Ship } from './fleets';
 import { hasOars } from './worldUtils';
-import { dock } from '../../state/actionsWorld';
+import { dock, updateWorldStatus } from '../../state/actionsWorld';
 
 const FRAMES_PER_SHIP = 8;
 const SHIP_VARIANTS = 2;
@@ -47,6 +47,20 @@ const createWorldCharacters = (map: Map) => {
   return {
     update: () => {
       player.update();
+
+      /*
+        The world player owns the live tile position while sailing; mirror it
+        into fleet state so sea-area and wind/current resolution always uses
+        the ship’s actual location instead of the stale docked position.
+       */
+      state.fleets[1].position = player.position();
+
+      /*
+        Re-resolve wind and current from the current position and date on
+        every movement step. The resolver is deterministic; updateWorldStatus
+        only pushes values to the HUD when they actually change.
+       */
+      updateWorldStatus();
 
       if (Input.getPressedE() && dock(player.position())) {
         player.setHeading('');

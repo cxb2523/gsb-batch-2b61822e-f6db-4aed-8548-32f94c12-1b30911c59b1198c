@@ -2,13 +2,25 @@ interface ShipWindFactorMap {
   [key: string]: [number, number, number, number, number];
 }
 
+/*
+  Factors indexed by the angle between heading and wind:
+  [0] dead tailwind, [1] side tailwind, [2] crosswind, [3] side headwind,
+  [4] headwind.
+
+  A following wind must never be slower than any other wind. The raw data had
+  several rows where the dead-tailwind value was lower than the side/crosswind
+  values (e.g. sail type 6 was [8, 10, 10, 10, 8]), which made ships slow down
+  when the wind was directly behind them. Only those dead-tailwind entries are
+  raised to match the best of the other directions; every other value is kept
+  as it was.
+ */
 export const shipWindFactorMap: ShipWindFactorMap = {
   1: [10, 10, 8, 6, 4],
-  2: [8, 9, 9, 7, 6],
+  2: [9, 9, 9, 7, 6],
   3: [10, 10, 10, 8, 6],
-  4: [9, 10, 10, 9, 7],
-  5: [9, 10, 10, 9, 7],
-  6: [8, 10, 10, 10, 8],
+  4: [10, 10, 10, 9, 7],
+  5: [10, 10, 10, 9, 7],
+  6: [10, 10, 10, 10, 8],
 };
 
 interface ShipData {

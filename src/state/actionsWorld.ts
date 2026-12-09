@@ -5,17 +5,11 @@ import Input from '../input';
 import updateInterface from './updateInterface';
 import { updateGeneral } from './actionsPort';
 import {
-  getCurrent,
-  getIsSummer,
-  getSeaArea,
-  getWind,
-} from '../game/world/windCurrent';
-import { START_DATE } from '../constants';
-import {
-  getTimeOfDay,
-  positionAdjacentToPort,
-  shouldUpdateWorldStatus,
-} from './selectors';
+  environmentsEqual,
+  resolveSailingEnvironment,
+  SailingEnvironment,
+} from '../game/world/sailingEnvironment';
+import { getTimeOfDay, positionAdjacentToPort } from './selectors';
 import { Position } from '../types';
 
 export const dock = (position: Position) => {
@@ -66,33 +60,40 @@ const updateProvisions = () => {
   updateInterface.provisions(provisions);
 };
 
-export const updateWorldStatus = () => {
+/*
+  The last environment pushed to the indicators. The resolver is
+  deterministic, so the HUD only needs updating when the sea area, season or a
+  wind/current value actually changes. `force` is for explicit sync points
+  such as casting off, where the readout must be refreshed even if the numbers
+  happen to match the previous snapshot.
+ */
+let lastEmittedEnvironment: SailingEnvironment | undefined;
+
+export const updateWorldStatus = (force = false) => {
   const { position } = state.fleets['1'];
 
   if (!position) {
     throw Error('Player fleet position is not set');
   }
 
-  const seaArea = getSeaArea(position);
+  const environment = resolveSailingEnvironment(position, state.timePassed);
 
-  const wind = getWind(seaArea, getIsSummer(START_DATE, state.timePassed));
-  const current = getCurrent(seaArea);
+  state.seaArea = environment.seaArea;
+  state.wind = environment.wind;
+  state.current = environment.current;
 
-  state.wind = wind;
-  state.current = current;
+  if (force || !environmentsEqual(lastEmittedEnvironment, environment)) {
+    lastEmittedEnvironment = environment;
 
-  updateInterface.indicators({
-    wind,
-    current,
-  });
+    updateInterface.indicators({
+      wind: environment.wind,
+      current: environment.current,
+    });
+  }
 };
 
 export const worldTimeTick = () => {
   state.timePassed += 20;
-
-  if (shouldUpdateWorldStatus()) {
-    updateWorldStatus();
-  }
 
   if (getTimeOfDay() === 0) {
     updateGeneral();
@@ -124,7 +125,17 @@ export const setSail = () => {
   state.portId = null;
   state.buildingId = null;
 
-  updateWorldStatus();
+  // Wind and current are re-resolved from the departure position and the
+  // current date, and pushed to the HUD immediately.
+  updateWorldStatus(true);
+
+  /*
+    Discard the previous world so the sailing player is recreated from the
+    fleet’s stored position with the current ship state (crew, flagship, oars).
+    Otherwise a stale player keeps its old position and speed model across
+    dock -> sail cycles, which shows up as speed disagreeing with displacement.
+   */
+  state.world = undefined;
 
   Input.reset();
 

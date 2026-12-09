@@ -110,6 +110,21 @@ describe('getShipSpeed', () => {
     expect(byCargo(95)).toBeLessThan(byCargo(80));
   });
 
+  test('an overloaded ship stops instead of computing a negative speed', () => {
+    // cargoFactor would be negative well past 1.8x capacity; the formula must
+    // clamp at 0 so the ship never sails backwards.
+    const byCargo = (total: number) =>
+      getShipSpeed(
+        { id: '1', cargo: [{ type: 'water', quantity: total }], crew: 5 },
+        sailor,
+        0,
+        { direction: 0, speed: 3 },
+      );
+
+    expect(byCargo(180)).toEqual(0);
+    expect(byCargo(1000)).toEqual(0);
+  });
+
   test('is increased by the sailor’s Navigation Level', () => {
     const byNavigationLevel = (navigationLevel: number) =>
       getShipSpeed(

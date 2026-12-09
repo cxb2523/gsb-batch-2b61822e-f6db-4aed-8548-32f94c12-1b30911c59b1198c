@@ -1,5 +1,6 @@
 import Assets from '../../assets';
 import { random } from '../../utils';
+import type { Velocity } from '../../state/state';
 
 export const getSeaArea = (position: { x: number; y: number }) => {
   const areaColumn = Math.floor(position.x / 72);
@@ -26,11 +27,27 @@ const randomDirection = (direction: number) => {
   return direction === 0 ? 7 : direction - 1;
 };
 
+/*
+  The raw, deterministic wind table value for a sea area and season.
+
+  Sailing state has to be reproducible: the same position and date must always
+  resolve to the same wind, otherwise the speed readout can disagree with the
+  actual displacement after the environment is refreshed. getWind()'s random
+  drift is kept as an explicitly sampled variant, but the authoritative sailing
+  environment uses these table values.
+ */
+export const getBaseWind = (seaArea: number, isSummer: boolean): Velocity => {
+  const data = Assets.data('windsCurrent');
+
+  return {
+    direction: data[isSummer ? seaArea : seaArea + 900],
+    speed: data[isSummer ? seaArea + 450 : seaArea + 1350],
+  };
+};
+
 export const getWind = (seaArea: number, isSummer: boolean) => {
-  const baseDirection =
-    Assets.data('windsCurrent')[isSummer ? seaArea : seaArea + 900];
-  const baseSpeed =
-    Assets.data('windsCurrent')[isSummer ? seaArea + 450 : seaArea + 1350];
+  const baseWind = getBaseWind(seaArea, isSummer);
+  const { direction: baseDirection, speed: baseSpeed } = baseWind;
 
   return {
     direction: randomDirection(baseDirection),
@@ -46,7 +63,7 @@ export const getIsSummer = (startDate: Date, timePassed: number) => {
   return currentMonth >= 3 && currentMonth < 9;
 };
 
-export const getCurrent = (seaArea: number) => ({
+export const getCurrent = (seaArea: number): Velocity => ({
   direction: Assets.data('windsCurrent')[seaArea + 1800],
   speed: Assets.data('windsCurrent')[seaArea + 2250],
 });

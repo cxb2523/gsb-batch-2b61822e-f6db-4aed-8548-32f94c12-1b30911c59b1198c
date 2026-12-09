@@ -1,4 +1,6 @@
-import { Position } from '../../types';
+import { directionToChanges } from '../../types';
+import type { Direction, Position } from '../../types';
+import type { Velocity } from '../../state/state';
 
 export const getHeadingWindDelta = (d1: number, d2: number) => {
   const delta = Math.abs(d1 - d2);
@@ -11,6 +13,84 @@ export const getHeadingWindDelta = (d1: number, d2: number) => {
 };
 
 export const hasOars = (shipId: string) => Number(shipId) >= 19;
+
+/*
+  Compass index convention shared by the wind/current tables, directionMap in
+  src/input.ts and the indicator sprite sheet: 0 = north, then clockwise
+  (1 = NE, 2 = east, 3 = SE, 4 = south, 5 = SW, 6 = west, 7 = NW).
+  Map tiles use a y axis that grows southwards, hence the negated cosine.
+ */
+export const compassIndexToVector = (direction: number): Position => {
+  const angle = (direction * Math.PI) / 4;
+  const snap = (value: number) => (Math.abs(value) < 1e-12 ? 0 : value);
+
+  return { x: snap(Math.sin(angle)), y: snap(-Math.cos(angle)) };
+};
+
+export const vectorToCompassIndex = (vector: Position): number => {
+  if (vector.x === 0 && vector.y === 0) {
+    return 0;
+  }
+
+  const index = Math.round((Math.atan2(vector.x, -vector.y) * 4) / Math.PI);
+
+  return ((index % 8) + 8) % 8;
+};
+
+/*
+  A speed of 40 moves the ship a full tile during one movement step, which is
+  the scale getShipSpeed() returns. Currents are converted to that same scale
+  so the speed readout equals the magnitude of the displacement the movement
+  code actually applies.
+ */
+export const SPEED_STEP_SCALE = 40;
+
+export const getCurrentDrift = (current: Velocity | undefined): Position => {
+  if (!current || current.speed <= 0) {
+    return { x: 0, y: 0 };
+  }
+
+  const unit = compassIndexToVector(current.direction);
+  const magnitude = current.speed / SPEED_STEP_SCALE;
+
+  return { x: unit.x * magnitude, y: unit.y * magnitude };
+};
+
+export interface StepMotion {
+  x: number;
+  y: number;
+  // Resultant ground speed on the 0..40 ship-speed scale.
+  groundSpeed: number;
+  // Nearest compass index of the resultant vector, or the neutral index.
+  direction: number;
+}
+
+/*
+  The ideal displacement of one movement step: propulsion along the heading
+  plus the ocean-current drift. It is the vector the movement code integrates,
+  and the basis for the speed/direction readouts, so wind, current, heading,
+  displayed speed and actual displacement stay consistent.
+ */
+export const getStepMotion = (
+  heading: Direction,
+  speed: number,
+  current: Velocity | undefined,
+): StepMotion => {
+  const { xDelta, yDelta } = directionToChanges[heading];
+  const isDiagonal = Math.abs(xDelta) > 0 && Math.abs(yDelta) > 0;
+  const magnitude = speed / SPEED_STEP_SCALE / (isDiagonal ? Math.SQRT2 : 1);
+  const drift = getCurrentDrift(current);
+
+  const x = xDelta * magnitude + drift.x;
+  const y = yDelta * magnitude + drift.y;
+
+  return {
+    x,
+    y,
+    groundSpeed: Math.hypot(x, y) * SPEED_STEP_SCALE,
+    direction: vectorToCompassIndex({ x, y }),
+  };
+};
 
 export const calculateDestination = (
   position: Position,

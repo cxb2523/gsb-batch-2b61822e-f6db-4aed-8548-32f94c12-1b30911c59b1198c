@@ -44,7 +44,12 @@ const getShipSpeed = (
 
   const capacityUsed =
     ship.cargo.reduce((total, { quantity }) => total + quantity, 0) + crew;
-  const cargoFactor = Math.min(1.5, 1.8 - capacityUsed / capacity);
+  /*
+    Clamp at zero: a heavily overloaded ship must slow to a stop, never
+    compute a negative speed (which would push it backwards and make the
+    speed readout jump away from the displacement).
+   */
+  const cargoFactor = Math.max(0, Math.min(1.5, 1.8 - capacityUsed / capacity));
 
   const navigationLevelFactor = (10 + sailor.navigationLevel) / 10;
 
@@ -59,7 +64,10 @@ const getShipSpeed = (
       navigationLevelFactor,
   );
 
-  return (baseSpeed * tackingFactor * sailor.stats.seamanship) / 75;
+  return Math.max(
+    0,
+    (baseSpeed * tackingFactor * sailor.stats.seamanship) / 75,
+  );
 };
 
 export default getShipSpeed;

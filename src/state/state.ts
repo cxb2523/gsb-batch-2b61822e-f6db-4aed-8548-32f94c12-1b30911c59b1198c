@@ -31,11 +31,14 @@ export interface State {
   portId: string | null;
   buildingId: string | null;
   timePassed: number;
-  world: World;
+  world: World | undefined;
   fleets: Fleets;
   seaArea: number | undefined;
   wind: Velocity;
   current: Velocity;
+  // Resultant ground velocity of the player’s flagship. Direction is a
+  // compass index (0 = N … 7 = NW, 8 = neutral) and speed is on the 0..40
+  // ship-speed scale, matching the actual per-step displacement.
   playerFleet: Velocity;
   port: Port;
   dayAtSea: number;
@@ -57,6 +60,10 @@ const state = {
   buildingId: null,
   timePassed: START_TIME_PASSED,
   fleets,
+  seaArea: undefined,
+  wind: { direction: 0, speed: 0 },
+  current: { direction: 0, speed: 0 },
+  playerFleet: { direction: 8, speed: 0 },
   dayAtSea: 0,
   gold: 0,
   quests: [] as QuestId[],

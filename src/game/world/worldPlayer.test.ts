@@ -1,5 +1,6 @@
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import createWorldPlayer from './worldPlayer';
+import state from '../../state/state';
 import { Position } from '../../types';
 
 vi.mock('../../state/updateInterface', () => ({
@@ -12,6 +13,15 @@ vi.mock('../../state/updateInterface', () => ({
 vi.mock('../../state/selectors');
 
 vi.mock('./shipSpeed', () => ({ default: () => 40 }));
+
+beforeEach(() => {
+  // A stocked fleet, calm wind and no current isolate heading-driven movement.
+  state.fleets['1'].ships = [
+    { id: '1', name: 'Balsa', crew: 5, cargo: [], durability: 30 },
+  ];
+  state.wind = { direction: 0, speed: 0 };
+  state.current = { direction: 0, speed: 0 };
+});
 
 const collisionAt = (collisionTiles: Position[]) => (position: Position) =>
   collisionTiles.some(
